@@ -3,11 +3,12 @@
 // app registration, Bluesky's app-password login); the state between steps is
 // sealed into `context` instead of being stored.
 import { errText } from '../../src/platforms/publish';
-import { EngineError } from './errors';
+import { appOf, appScope, withEnv } from './appkeys';
+import { EngineError, scrubber } from './errors';
 import { blueskyService, platformOf, providerFor, publicHost } from './platforms';
 import { expiry } from './publish';
 import { seal, unseal } from './seal';
-import type { ChannelTokens, ConnectedAccount, ConnectResult, ConnectStep, Platform } from './types';
+import type { AppCredentials, ChannelTokens, ConnectedAccount, ConnectResult, ConnectStep, Platform } from './types';
 
 /** A connect has this long between steps. */
 const CONNECT_TTL_MS = 30 * 60_000;
@@ -15,28 +16,29 @@ const MAX_PAGES = 100;
 
 type Client = { client_id: string; client_secret: string; instanceUrl: string };
 type PageOption = { id: string; pageId?: string; label: string; picture?: string };
-type Ctx =
+/** `app`: the per-call app credential the connect started with; inside the sealed (encrypted) context only. */
+type Ctx = { app?: AppCredentials } & (
   | { phase: 'bluesky' }
   | { phase: 'instance' }
   | { phase: 'oauth'; state: string; codeVerifier: string; client?: Client }
-  | { phase: 'page'; token: string; pages: PageOption[] };
+  | { phase: 'page'; token: string; pages: PageOption[] });
 
 // Postiz never says which variable X's redirect comes from first; the engine only uses FRONTEND_URL.
 delete process.env.X_URL;
 
 /**
  * Postiz builds redirect URLs from process.env.FRONTEND_URL, which is global
- * to the isolate. Each provider reads it synchronously when the call starts
- * (building the authorize URL, or the token request's body), before its first
- * await, so setting it in the same synchronous turn hands each call its own
- * base even when calls for different callers interleave. No lock: a promise
- * resolved from another request's context hangs in workerd.
- * test/engine.test.mjs runs interleaved connects with different bases to keep
- * this true across Postiz updates.
+ * to the isolate. The call's own base is put in its environment scope (see
+ * appkeys.ts), so the provider reads that one wherever it reads it. It is also
+ * set on the shared environment in the same synchronous turn, as before: each
+ * provider reads it before its first await, which keeps this right should the
+ * scope be unavailable. No lock: a promise resolved from another request's
+ * context hangs in workerd. test/engine.test.mjs runs interleaved connects
+ * with different bases to keep this true across Postiz updates.
  */
 function withRedirectBase<T>(base: string, fn: () => Promise<T>): Promise<T> {
   process.env.FRONTEND_URL = base;
-  return fn();
+  return withEnv({ FRONTEND_URL: base }, fn);
 }
 
 /** `<base>/integrations/social/<platform>`, https (http only on localhost), no query. Returns <base>. */
@@ -60,6 +62,7 @@ const next = async (env: Env, platform: Platform, redirectUri: string, step: Con
   step,
   context: await seal(env.ENGINE_SECRET, 'connect', bind(platform, redirectUri), ctx, CONNECT_TTL_MS),
 });
+const sameApp = (a?: AppCredentials, b?: AppCredentials) => (!a && !b) || (!!a && !!b && a.clientId === b.clientId && a.clientSecret === b.clientSecret);
 const done = (tokens: ChannelTokens, account: ConnectedAccount): ConnectResult => ({ step: { kind: 'done', tokens, account }, context: '' });
 const clean = <T extends Record<string, unknown>>(o: T) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined && v !== null && v !== '')) as T;
 
@@ -80,23 +83,43 @@ const instanceForm = (error?: string): ConnectStep => ({
   ...(error ? { error } : {}),
 });
 
-export async function connectStart(env: Env, platformIn: unknown, redirectUri: string): Promise<ConnectResult> {
+export async function connectStart(env: Env, platformIn: unknown, redirectUri: string, appIn?: unknown): Promise<ConnectResult> {
   const platform = platformOf(platformIn);
   const base = redirectBase(platform, redirectUri);
-  const p = providerFor(platform, env as any);
+  const keys = appScope(platform, appIn);
+  const app = appOf(platform, keys);
+  const p = providerFor(platform, env as any, keys);
   if (platform === 'bluesky') return next(env, platform, redirectUri, blueskyForm(), { phase: 'bluesky' });
   if (platform === 'mastodon') return next(env, platform, redirectUri, instanceForm(), { phase: 'instance' });
-  const { url, codeVerifier, state } = await withRedirectBase(base, () => p.generateAuthUrl()).catch((err) => {
+  const { url, codeVerifier, state } = await withEnv(keys, () => withRedirectBase(base, () => p.generateAuthUrl())).catch((err) => {
     throw new EngineError('platform', `${platform} did not start the login: ${errText(err)}`);
   });
-  return next(env, platform, redirectUri, { kind: 'redirect', url }, { phase: 'oauth', state, codeVerifier });
+  return next(env, platform, redirectUri, { kind: 'redirect', url }, { phase: 'oauth', state, codeVerifier, ...(app ? { app } : {}) });
 }
 
-export async function connectStep(env: Env, platformIn: unknown, redirectUri: string, context: string, answerIn: unknown): Promise<ConnectResult> {
+/**
+ * The next connect step. A connect started with an `app` keeps using it (it is
+ * in the sealed context); `appIn`, when given, must be the same credential.
+ */
+export async function connectStep(env: Env, platformIn: unknown, redirectUri: string, context: string, answerIn: unknown, appIn?: unknown): Promise<ConnectResult> {
   const platform = platformOf(platformIn);
   const base = redirectBase(platform, redirectUri);
-  const p = providerFor(platform, env as any);
+  const given = appOf(platform, appScope(platform, appIn));
   const ctx = await unseal<Ctx>(env.ENGINE_SECRET, 'connect', bind(platform, redirectUri), context);
+  if (given && !sameApp(given, ctx.app)) throw new EngineError('invalid', 'this connect was started with another app credential (or none); start again');
+  const keys = appScope(platform, ctx.app);
+  // The sealed app's secret is cut out of anything this step returns or throws, even when the request did not carry it.
+  const scrub = scrubber(ctx.app?.clientSecret);
+  try {
+    return scrub(await withEnv(keys, () => stepWith(env, platform, redirectUri, base, providerFor(platform, env as any, keys), ctx, answerIn)));
+  } catch (err: any) {
+    if (err instanceof Error) err.message = scrub(err.message);
+    throw err;
+  }
+}
+
+async function stepWith(env: Env, platform: Platform, redirectUri: string, base: string, p: ReturnType<typeof providerFor>, ctx: Ctx, answerIn: unknown): Promise<ConnectResult> {
+  const app = ctx.app ? { app: ctx.app } : {};
   const answer: Record<string, string> = {};
   for (const [k, v] of Object.entries(answerIn && typeof answerIn === 'object' ? answerIn : {})) if (typeof v === 'string') answer[k] = v.slice(0, 4000);
 
@@ -124,7 +147,7 @@ export async function connectStep(env: Env, platformIn: unknown, redirectUri: st
         const app = await (p as any).externalUrl(instanceUrl);
         if (!app?.client_id || !app?.client_secret) throw new Error('no client');
         const client: Client = { client_id: String(app.client_id), client_secret: String(app.client_secret), instanceUrl };
-        process.env.FRONTEND_URL = base; // again: another connect may have set it while this one awaited
+        process.env.FRONTEND_URL = base; // again (for the shared environment): another connect may have set it while this one awaited
         return { client, auth: await (p as any).generateAuthUrl(undefined, client) };
       }).catch(() => null);
       if (!started) return next(env, platform, redirectUri, instanceForm(`Could not register with ${host}. Check the address.`), ctx);
@@ -157,7 +180,7 @@ export async function connectStep(env: Env, platformIn: unknown, redirectUri: st
         return next(
           env, platform, redirectUri,
           { kind: 'choose', title: platform === 'instagram' ? 'Choose the Instagram account to post as' : 'Choose the Facebook Page to post as', options: options.map(({ pageId: _, ...o }) => o) },
-          { phase: 'page', token: auth.accessToken, pages: options }
+          { phase: 'page', token: auth.accessToken, pages: options, ...app }
         );
       }
       const instance = ctx.client ? new URL(ctx.client.instanceUrl).host : undefined;

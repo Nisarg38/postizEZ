@@ -18,6 +18,24 @@ export function redact(text: string): string {
     .slice(0, 2000);
 }
 
+/**
+ * A per-call app's secret is never handed back: should a platform or a
+ * provider echo it, it is cut out of whatever the call returns or throws.
+ * Sealed blobs and the channel's tokens are left as they are (ciphertext and
+ * tokens are not text a secret could be echoed into).
+ */
+const OPAQUE = new Set(['context', 'pending', 'tokens']);
+export function scrubber(secret: unknown): <V>(v: V) => V {
+  if (typeof secret !== 'string' || !secret) return (v) => v;
+  const deep = (v: any): any => {
+    if (typeof v === 'string') return v.split(secret).join('…');
+    if (Array.isArray(v)) return v.map(deep);
+    if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, OPAQUE.has(k) ? x : deep(x)]));
+    return v;
+  };
+  return deep;
+}
+
 // Vendored Postiz code logs freely (whole error objects, request bodies).
 // The engine must never log tokens, post text or account ids, so console is
 // silenced for the whole isolate; `log` below is the only way out.

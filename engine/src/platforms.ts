@@ -30,9 +30,9 @@ export function platformOf(value: unknown): Platform {
   return value as Platform;
 }
 
-/** The provider for a platform, once its app keys are set. */
-export function providerFor(platform: Platform, env: Record<string, unknown>) {
-  if (!configured(platform, env)) throw new EngineError('not_configured', `${platform} has no app keys in this engine`);
+/** The provider for a platform, once its app keys are set (in the engine, or for this call: `app`). */
+export function providerFor(platform: Platform, env: Record<string, unknown>, app?: Readonly<Record<string, string>>) {
+  if (!app && !configured(platform, env)) throw new EngineError('not_configured', `${platform} has no app keys in this engine`);
   return provider(platform);
 }
 

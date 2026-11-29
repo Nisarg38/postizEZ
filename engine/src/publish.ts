@@ -3,10 +3,11 @@
 import { BadBody, Disconnect, PublishedWithError, RefreshToken, type PendingCheckResponse, type PostResponse } from '../../src/platforms';
 import { checkPendingOnce, errText, rateLimited, startPublish, transient, type PublishAccount, type PublishPost } from '../../src/platforms/publish';
 import { withDefaults } from '../../src/platforms';
+import { appOf, withEnv } from './appkeys';
 import { EngineError, redact } from './errors';
 import { Ambiguous, HeldBack, RateLimited, accountOf, diffSent, providerFor, tracked, type Sent } from './platforms';
 import { seal, unseal } from './seal';
-import type { ChannelRef, ChannelTokens, EnginePost, PublishResult } from './types';
+import type { ChannelRef, ChannelTokens, EnginePost, Platform, PublishResult } from './types';
 
 
 /** A pending publish can be continued for this long. */
@@ -38,35 +39,44 @@ export function postOf(platform: string, post: EnginePost): PublishPost {
   };
 }
 
-/** A pending blob belongs to one channel on one server: it cannot be replayed against another. */
-const binding = (ch: ChannelRef) => {
+type Keys = Readonly<Record<string, string>> | undefined;
+
+/**
+ * A pending blob belongs to one channel on one server, and to the app it was
+ * published with (its client id, when the call passed `app`): it cannot be
+ * replayed against another. The binding is authenticated, not stored in the blob.
+ */
+const binding = (ch: ChannelRef, keys: Keys) => {
   const a = accountOf(ch);
   const d = a.customInstanceDetails ? JSON.parse(a.customInstanceDetails) : {};
-  return JSON.stringify([a.platform, ch.externalId, d.instanceUrl || d.service || '']);
+  const parts: string[] = [a.platform, ch.externalId, d.instanceUrl || d.service || ''];
+  const app = appOf(a.platform as Platform, keys);
+  if (app) parts.push(`app:${app.clientId}`);
+  return JSON.stringify(parts);
 };
 
-export async function publish(env: Env, channel: ChannelRef, post: EnginePost): Promise<PublishResult> {
+export async function publish(env: Env, channel: ChannelRef, post: EnginePost, keys?: Keys): Promise<PublishResult> {
   const a = accountOf(channel);
   const p = postOf(a.platform, post);
-  providerFor(channel.platform, env as any);
-  return tracked(async (sent) => {
+  providerFor(channel.platform, env as any, keys);
+  return withEnv(keys, () => tracked(async (sent) => {
     let started;
     try {
       started = await startPublish(a, p);
     } catch (err) {
       return classify(a.platform, err, sent);
     }
-    return settle(env, channel, a, started.res, sent, { note: started.note });
-  });
+    return settle(env, channel, a, started.res, sent, { note: started.note, keys });
+  }));
 }
 
-export async function continuePublish(env: Env, channel: ChannelRef, pending: string): Promise<PublishResult> {
+export async function continuePublish(env: Env, channel: ChannelRef, pending: string, keys?: Keys): Promise<PublishResult> {
   const a = accountOf(channel);
-  providerFor(channel.platform, env as any);
-  const blob = await unseal<Pending>(env.ENGINE_SECRET, 'pending', binding(channel), pending);
-  return tracked((sent) =>
-    settle(env, channel, a, { id: '', postId: '', releaseURL: '', status: 'pending', pendingData: blob.pendingData }, sent, { continuing: true, wrote: !!blob.wrote, note: blob.warning })
-  );
+  providerFor(channel.platform, env as any, keys);
+  const blob = await unseal<Pending>(env.ENGINE_SECRET, 'pending', binding(channel, keys), pending);
+  return withEnv(keys, () => tracked((sent) =>
+    settle(env, channel, a, { id: '', postId: '', releaseURL: '', status: 'pending', pendingData: blob.pendingData }, sent, { continuing: true, wrote: !!blob.wrote, note: blob.warning, keys })
+  ));
 }
 
 /**
@@ -80,7 +90,7 @@ export async function continuePublish(env: Env, channel: ChannelRef, pending: st
  */
 async function settle(
   env: Env, channel: ChannelRef, a: PublishAccount, res: PostResponse, sent: Sent,
-  o: { note?: string; continuing?: boolean; wrote?: boolean }
+  o: { note?: string; continuing?: boolean; wrote?: boolean; keys?: Keys }
 ): Promise<PublishResult> {
   if (res.status !== 'pending') return published(res.postId, res.releaseURL, o.note);
   let data = res.pendingData;
@@ -88,7 +98,7 @@ async function settle(
   let wrote = !!o.wrote || sent.okPublishWrites > 0;
   const later = async (retryAfterMs = CHECK_AFTER_MS): Promise<PublishResult> => ({
     status: 'pending',
-    pending: await seal(env.ENGINE_SECRET, 'pending', binding(channel), { pendingData: data, ...(wrote ? { wrote } : {}), ...(o.note ? { warning: o.note.slice(0, 500) } : {}) } satisfies Pending, PENDING_TTL_MS),
+    pending: await seal(env.ENGINE_SECRET, 'pending', binding(channel, o.keys), { pendingData: data, ...(wrote ? { wrote } : {}), ...(o.note ? { warning: o.note.slice(0, 500) } : {}) } satisfies Pending, PENDING_TTL_MS),
     retryAfterMs,
   });
   for (let i = 0; i < INLINE_STEPS; i++) {
@@ -155,13 +165,13 @@ export function classify(platform: string, err: any, sent: Sent): PublishResult 
 }
 
 /** The provider's own refresh. Providers without one (X, Mastodon, Bluesky, Facebook pages) need a reconnect instead. */
-export async function refreshToken(env: Env, channel: ChannelRef): Promise<ChannelTokens> {
+export async function refreshToken(env: Env, channel: ChannelRef, keys?: Keys): Promise<ChannelTokens> {
   const a = accountOf(channel);
-  const p = providerFor(channel.platform, env as any);
+  const p = providerFor(channel.platform, env as any, keys);
   if (!channel.tokens.refreshToken) throw new EngineError('reconnect', `this ${a.platform} channel has no refresh token; reconnect it`);
   let fresh;
   try {
-    fresh = await p.refreshToken(channel.tokens.refreshToken);
+    fresh = await withEnv(keys, () => p.refreshToken(channel.tokens.refreshToken!));
   } catch (err) {
     if (err instanceof RefreshToken || err instanceof Disconnect) throw new EngineError('reconnect', `${a.platform} refused the refresh; reconnect the channel`);
     throw new EngineError('platform', `${a.platform} refresh failed: ${errText(err)}`);

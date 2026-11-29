@@ -4,7 +4,8 @@
 // and media URLs arrive with each call and are never kept; the state a
 // multi-step call needs is sealed and handed back to the caller.
 import { WorkerEntrypoint } from 'cloudflare:workers';
-import { log } from './errors';
+import { appScope, withEnv } from './appkeys';
+import { log, scrubber } from './errors';
 import { EngineError } from './errors';
 import { requireSecret } from './seal';
 import { ENGINE_PLATFORMS, accountOf, platformOf, providerFor } from './platforms';
@@ -17,18 +18,25 @@ import type * as T from './types';
 export type * from './types';
 
 /** Runs one call with a single log line of method, platform and outcome. */
-async function call<R>(method: string, platform: unknown, fn: () => Promise<R>, outcome: (r: R) => string = () => 'ok'): Promise<R> {
+async function call<R>(method: string, platform: unknown, fn: () => Promise<R>, outcome: (r: R) => string = () => 'ok', app?: unknown): Promise<R> {
   const p = typeof platform === 'string' && (ENGINE_PLATFORMS as string[]).includes(platform) ? platform : 'unknown';
+  const scrub = scrubber((app as any)?.clientSecret);
   try {
-    const r = await fn();
+    const r = scrub(await fn());
     log(method, p, outcome(r));
     return r;
   } catch (err: any) {
     log(method, p, err instanceof EngineError ? `error:${err.code}` : 'error');
-    if (err instanceof EngineError) throw err;
-    throw new EngineError('platform', err?.message || String(err));
+    if (err instanceof EngineError) {
+      err.message = scrub(err.message);
+      throw err;
+    }
+    throw new EngineError('platform', scrub(err?.message || String(err)));
   }
 }
+
+/** The request's per-call app credential as environment overrides (none: undefined). */
+const keysOf = (platform: unknown, app: unknown) => appScope(platformOf(platform), app);
 
 const req = <R>(r: R): R => {
   if (!r || typeof r !== 'object') throw new EngineError('invalid', 'expected a request object');
@@ -45,44 +53,52 @@ export class Engine extends WorkerEntrypoint<Env> implements T.Engine {
     }, (v) => (v.ok ? 'ok' : 'invalid'));
   }
 
-  publish(r: { channel: T.ChannelRef; post: T.EnginePost }): Promise<T.PublishResult> {
+  publish(r: { channel: T.ChannelRef; post: T.EnginePost; app?: T.AppCredentials }): Promise<T.PublishResult> {
     return call('publish', r?.channel?.platform, async () => {
       // Bad requests are answers, not exceptions: nothing was sent.
+      let keys;
       try {
         requireSecret(this.env);
         accountOf(req(r).channel);
         postOf(r.channel.platform, r.post);
-        providerFor(r.channel.platform, this.env as any);
+        keys = keysOf(r.channel.platform, r.app);
+        providerFor(r.channel.platform, this.env as any, keys);
       } catch (err) {
         if (err instanceof EngineError) return { status: 'failed', error: err.message, code: 'invalid' } as T.PublishResult;
         throw err;
       }
-      return publish(this.env, r.channel, r.post);
-    }, (v) => v.status);
+      return publish(this.env, r.channel, r.post, keys);
+    }, (v) => v.status, r?.app);
   }
 
-  continuePublish(r: { channel: T.ChannelRef; pending: string }): Promise<T.PublishResult> {
-    return call('continuePublish', r?.channel?.platform, () => continuePublish(this.env, req(r).channel, r.pending), (v) => v.status);
+  continuePublish(r: { channel: T.ChannelRef; pending: string; app?: T.AppCredentials }): Promise<T.PublishResult> {
+    return call('continuePublish', r?.channel?.platform, () => continuePublish(this.env, req(r).channel, r.pending, keysOf(r.channel?.platform, r.app)), (v) => v.status, r?.app);
   }
 
-  checkStatus(r: { channel: T.ChannelRef; externalId?: string; text?: string; since?: number }): Promise<T.StatusResult> {
-    return call('checkStatus', r?.channel?.platform, () => checkStatus(this.env, req(r).channel, r.externalId, r.text, r.since), (v) => v.status);
+  checkStatus(r: { channel: T.ChannelRef; externalId?: string; text?: string; since?: number; app?: T.AppCredentials }): Promise<T.StatusResult> {
+    return call('checkStatus', r?.channel?.platform, async () => {
+      const keys = keysOf(req(r).channel?.platform, r.app);
+      return withEnv(keys, () => checkStatus(this.env, r.channel, r.externalId, r.text, r.since));
+    }, (v) => v.status, r?.app);
   }
 
-  refreshToken(r: { channel: T.ChannelRef }): Promise<T.ChannelTokens> {
-    return call('refreshToken', r?.channel?.platform, () => refreshToken(this.env, req(r).channel));
+  refreshToken(r: { channel: T.ChannelRef; app?: T.AppCredentials }): Promise<T.ChannelTokens> {
+    return call('refreshToken', r?.channel?.platform, () => refreshToken(this.env, req(r).channel, keysOf(r.channel?.platform, r.app)), undefined, r?.app);
   }
 
-  connectStart(r: { platform: T.Platform; redirectUri: string }): Promise<T.ConnectResult> {
-    return call('connectStart', r?.platform, () => connectStart(this.env, req(r).platform, r.redirectUri), (v) => v.step.kind);
+  connectStart(r: { platform: T.Platform; redirectUri: string; app?: T.AppCredentials }): Promise<T.ConnectResult> {
+    return call('connectStart', r?.platform, () => connectStart(this.env, req(r).platform, r.redirectUri, r.app), (v) => v.step.kind, r?.app);
   }
 
-  connectStep(r: { platform: T.Platform; redirectUri: string; context: string; answer: Record<string, string> }): Promise<T.ConnectResult> {
-    return call('connectStep', r?.platform, () => connectStep(this.env, req(r).platform, r.redirectUri, r.context, r.answer), (v) => v.step.kind);
+  connectStep(r: { platform: T.Platform; redirectUri: string; context: string; answer: Record<string, string>; app?: T.AppCredentials }): Promise<T.ConnectResult> {
+    return call('connectStep', r?.platform, () => connectStep(this.env, req(r).platform, r.redirectUri, r.context, r.answer, r.app), (v) => v.step.kind, r?.app);
   }
 
-  fetchMetrics(r: { channel: T.ChannelRef; externalIds: string[] }): Promise<Record<string, T.PostMetrics>> {
-    return call('fetchMetrics', r?.channel?.platform, () => fetchMetrics(this.env, req(r).channel, r.externalIds));
+  fetchMetrics(r: { channel: T.ChannelRef; externalIds: string[]; app?: T.AppCredentials }): Promise<Record<string, T.PostMetrics>> {
+    return call('fetchMetrics', r?.channel?.platform, async () => {
+      const keys = keysOf(req(r).channel?.platform, r.app);
+      return withEnv(keys, () => fetchMetrics(this.env, r.channel, r.externalIds));
+    }, undefined, r?.app);
   }
 }
 
