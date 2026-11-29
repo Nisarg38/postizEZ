@@ -1,0 +1,103 @@
+# Architecture
+
+```text
+ agents ──MCP/HTTP──┐                                    ┌──▶ Facebook · Instagram · X · Reddit
+ CLI ──────HTTP─────┼──▶ Worker ──▶ R2 bucket ◀── cron ──┤    (Postiz provider code, unmodified)
+ owner ───browser───┘   (auth · operations · connect)
+```
+
+- **Stateless.** Every minute, the cron reads `queue/`, publishes what's due, records the outcome and exits. Nothing runs between calls.
+- **R2 is the database.** Each record is a JSON file, so any tool that speaks S3 can inspect it.
+- **Postiz does the platform work.** postizEZ adds scheduling, storage, access control and the interfaces.
+
+## Repo layout
+
+```text
+AGENTS.md                 the short version, for agents
+cli/postizez.mjs          CLI: setup, tokens, posts, and the stdio MCP bridge
+src/
+  index.ts                Worker entry: routes (public / token) and the cron
+  auth.ts                 client tokens: roles, account limits, expiry, IP pinning
+  operations.ts           every operation (one table → HTTP API + MCP tools)
+  mcp.ts                  MCP server (Streamable HTTP, stateless)
+  scheduler.ts            the cron: claim → publish → finish pending posts
+  storage.ts              R2 layout and helpers
+  housekeeping.ts         hourly cleanup
+  dashboard.ts            HTML pages
+  platforms/
+    index.ts              the only file that imports Postiz: provider registry
+    connect.ts            OAuth connect flow (Postiz's auth code) and one-time links
+    delete.ts             deleting live posts (Postiz has no delete)
+upstream/                 everything that comes from Postiz
+  postiz.lock.json        pinned release (tag + SHA) and provider list
+  sync.mjs                copies the pinned files into vendor/, byte for byte
+  shims/                  build-time stand-ins for parts that can't run on Workers
+  vendor/postiz/          generated: never edit
+  typecheck.mjs           strict typecheck of our code (Postiz's files are exempt)
+test/                     unit tests and end-to-end tests (npm test)
+docs/                     everything else
+```
+
+## Storage layout (R2)
+
+| Key | Contents |
+|---|---|
+| `queue/<publish-time>__<id>.json` | Scheduled posts. Keys sort by time, so the cron stops at the first future post |
+| `pending/<updated>__<id>.json` | Accepted by the platform, still processing |
+| `done/<rev>__<id>.json` | Published (`result.url`, optional `deletedAt`). `<rev>` counts down with time, so the newest list first |
+| `failed/<rev>__<id>.json` | Gave up (`error`) |
+| `index/<id>` | The post's current key, for lookups by id |
+| `accounts/<platform>:<id>.json` | Connected accounts and their tokens |
+| `clients/<id>.json` | Client tokens (hash, role, limits) |
+| `tickets/<id>.json` | One-time connect links (cleaned up after an hour) |
+| `oauth/<state>.json`, `oauth/pick-<id>.json` | In-flight OAuth handshakes and page choices (cleaned up after an hour) |
+| `idem/<hash>.json` | Idempotency keys (cleaned up after 7 days) |
+| `media/<id>.<ext>` | Uploaded media, served at `/media/…` (see `MEDIA_RETENTION_DAYS`) |
+
+Edits (`update_post`, `cancel_post`, `retry_post`) take the same conditional-write claim as the cron before they change a post, so an edit and a publish can never both win.
+
+## Scheduler
+
+1. **List.** List `queue/` (time-sorted) and take up to 3 posts that are due (`MAX_POSTS_PER_RUN`).
+2. **Claim.** Rewrite each post with `claimedAt` using an R2 conditional write (etag compare-and-swap). If several runs overlap, exactly one wins. A claim older than 15 minutes means a run died mid-publish: the post goes to `failed` and is *not* retried blind, because it may already be live.
+3. **Publish.** Call the provider's `postPending` (or `post`). Postiz's provider API returns either a final result or `pending`.
+4. **Finish pending posts.** Each run checks `pending/` with `checkPostStatus`, then `finalizePost`. That's the same flow Postiz's own workflow uses, without blocking any run.
+5. **Refresh tokens when rejected.** If the platform rejects a token, the provider's `refreshToken()` runs once, the new token is saved, and the call is retried. Postiz throws `RefreshToken` only before anything was published, so this can't duplicate a post. If that fails too, the account is marked `needsReconnect` and `get_status` says so.
+6. **Retry only what's safe.** Rate limits are requeued (the platform refused before posting). Anything else fails for a human or agent to check, since it may have gone live.
+7. **Housekeeping**, hourly: expired tokens, stale logins, old idempotency keys and unused media (`src/housekeeping.ts`).
+
+## Staying in step with Postiz
+
+- `upstream/postiz.lock.json` pins one Postiz release by tag and commit SHA.
+- `npm run sync` copies the listed providers, and every Postiz file they import, into `upstream/vendor/postiz/` byte for byte. It fails if Postiz adds a dependency that isn't installed or shimmed.
+- `upstream/shims/` replaces what can't run on Workers:
+
+  | Postiz uses | Replaced with |
+  |---|---|
+  | `@prisma/client` | Types only |
+  | `@temporalio/activity` | A plain `Error` subclass |
+  | `sharp` | Pass-through: X images are uploaded as originals |
+  | `undici` and the SSRF dispatcher | Workers `fetch` |
+
+- The `upstream` GitHub Action checks daily for a new Postiz release. When one appears, it re-vendors, typechecks and builds, then opens a PR titled `postiz → vX.Y.Z (sha)`.
+- Only `src/platforms/index.ts` imports Postiz. Everything else uses its `SocialProvider` interface, so most releases need no code change.
+
+**Adding a platform**, for example Bluesky:
+
+1. Add it to `providers` in `upstream/postiz.lock.json`.
+2. Run `npm run sync`.
+3. Register it in `src/platforms/index.ts`, with its app-key names.
+
+## Development
+
+```sh
+npm install
+cp .dev.vars.example .dev.vars      # set ADMIN_TOKEN=dev for local use
+npm run dev                         # http://localhost:8787, local R2
+curl "localhost:8787/__scheduled?cron=*+*+*+*+*"     # run the cron once
+POSTIZEZ_URL=http://localhost:8787 POSTIZEZ_TOKEN=dev node cli/postizez.mjs status
+npm run typecheck && npm run build
+npm test                            # unit tests + the Worker in wrangler dev (local R2, no real posts)
+```
+
+**Testing against real platforms:** use the staging environment, which is a separate Worker and bucket. Run `npx wrangler r2 bucket create postizez-staging && npx wrangler deploy --env staging`, and connect test Pages or accounts only. Never test on brand accounts.

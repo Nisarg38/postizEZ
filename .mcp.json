@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "postizez": {
+      "command": "node",
+      "args": ["cli/postizez.mjs", "mcp"]
+    }
+  }
+}

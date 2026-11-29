@@ -1,0 +1,9 @@
+# Platform app keys (optional; add the ones you use). See docs/browser-playbook.md.
+FACEBOOK_APP_ID=
+FACEBOOK_APP_SECRET=
+X_API_KEY=
+X_API_SECRET=
+REDDIT_CLIENT_ID=
+REDDIT_CLIENT_SECRET=
+# Optional root credential. Agents should use client tokens from `postizez setup` instead.
+ADMIN_TOKEN=

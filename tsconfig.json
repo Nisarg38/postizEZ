@@ -1,0 +1,25 @@
+{
+  "compilerOptions": {
+    "target": "es2022",
+    "module": "es2022",
+    "moduleResolution": "bundler",
+    "lib": ["es2022"],
+    "types": ["@cloudflare/workers-types", "node"],
+    "strict": true,
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+    "esModuleInterop": true,
+    "experimentalDecorators": true,
+    "noEmit": true,
+    "paths": {
+      "@prisma/client": ["./upstream/shims/prisma-client.ts"],
+      "@temporalio/activity": ["./upstream/shims/temporal-activity.ts"],
+      "sharp": ["./upstream/shims/sharp.ts"],
+      "undici": ["./upstream/shims/undici.ts"],
+      "@gitroom/nestjs-libraries/dtos/webhooks/ssrf.safe.dispatcher": ["./upstream/shims/ssrf-safe-dispatcher.ts"],
+      "@gitroom/nestjs-libraries/*": ["./upstream/vendor/postiz/libraries/nestjs-libraries/src/*"],
+      "@gitroom/helpers/*": ["./upstream/vendor/postiz/libraries/helpers/src/*"]
+    }
+  },
+  "include": ["src", "upstream/shims"]
+}

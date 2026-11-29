@@ -1,0 +1,40 @@
+# Daily: if Postiz published a new release, re-vendor its providers at that
+# release's SHA, build, and open a PR. Merging it (Workers Builds) redeploys.
+name: postiz upstream
+on:
+  schedule: [{ cron: '17 6 * * *' }]
+  workflow_dispatch:
+    inputs:
+      tag: { description: 'Postiz tag (default: latest release)', required: false }
+permissions: { contents: write, pull-requests: write, actions: write }
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - id: tag
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          TAG="${{ inputs.tag }}"
+          [ -n "$TAG" ] || TAG=$(gh release view --repo gitroomhq/postiz-app --json tagName -q .tagName)
+          CUR=$(node -p "require('./upstream/postiz.lock.json').tag")
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          [ "$TAG" != "$CUR" ] && echo "changed=true" >> "$GITHUB_OUTPUT" || echo "Already on $CUR"
+      - if: steps.tag.outputs.changed == 'true'
+        run: npm run sync -- --tag "${{ steps.tag.outputs.tag }}"
+      - if: steps.tag.outputs.changed == 'true'
+        run: npm run typecheck && npm run build && npm test
+      - if: steps.tag.outputs.changed == 'true'
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          TAG="${{ steps.tag.outputs.tag }}"; SHA=$(node -p "require('./upstream/postiz.lock.json').sha.slice(0,7)")
+          git config user.name "postizEZ bot"; git config user.email "postizez-bot@users.noreply.github.com"
+          git checkout -b "postiz/$TAG"; git add -A
+          git commit -m "postiz → $TAG ($SHA)"
+          git push -f origin "postiz/$TAG"
+          gh pr create --title "postiz → $TAG ($SHA)" --body "Re-vendored Postiz providers at [$TAG](https://github.com/gitroomhq/postiz-app/releases/tag/$TAG). Build and typecheck passed. Vendored files are unmodified; see upstream/vendor/postiz/MANIFEST.json." || true
+          # GITHUB_TOKEN PRs don't trigger CI on their own; start it so the PR shows checks.
+          gh workflow run ci.yml --ref "postiz/$TAG"

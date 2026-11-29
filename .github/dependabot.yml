@@ -1,0 +1,14 @@
+# Monthly, grouped, so updates arrive as one PR per ecosystem. Postiz itself is
+# tracked by the upstream workflow, not here.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule: { interval: monthly }
+    groups:
+      npm: { patterns: ['*'] }
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: monthly }
+    groups:
+      actions: { patterns: ['*'] }

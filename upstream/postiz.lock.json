@@ -1,0 +1,11 @@
+{
+  "repo": "https://github.com/gitroomhq/postiz-app.git",
+  "tag": "v2.26.0",
+  "sha": "132859f32d854830ce44b509da87409c3ec10a77",
+  "providers": [
+    "facebook",
+    "instagram",
+    "x",
+    "reddit"
+  ]
+}

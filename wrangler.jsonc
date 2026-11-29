@@ -1,0 +1,28 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "postizez",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-19",
+  // process.env is populated from vars/secrets; Postiz providers read their app keys from it.
+  "compatibility_flags": ["nodejs_compat"],
+  "triggers": { "crons": ["* * * * *"] },
+  "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "postizez" }],
+  "observability": { "enabled": true },
+  // Build-time shims: Postiz files stay byte-for-byte; these replace the parts
+  // that cannot run on Workers. Paths for "@gitroom/*" are in tsconfig.json.
+  "alias": {
+    "@prisma/client": "./upstream/shims/prisma-client.ts",
+    "@temporalio/activity": "./upstream/shims/temporal-activity.ts",
+    "sharp": "./upstream/shims/sharp.ts",
+    "undici": "./upstream/shims/undici.ts"
+  },
+  // `wrangler deploy --env staging`: separate Worker and bucket for testing
+  // against real platforms with test accounts.
+  "env": {
+    "staging": {
+      "name": "postizez-staging",
+      "triggers": { "crons": ["* * * * *"] },
+      "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "postizez-staging" }]
+    }
+  }
+}

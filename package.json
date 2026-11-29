@@ -1,0 +1,67 @@
+{
+  "name": "postizez",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "axios": "^1.21.1",
+    "class-transformer": "^0.5.1",
+    "class-validator": "^0.14.4",
+    "class-validator-jsonschema": "^5.2.0",
+    "dayjs": "^1.11.19",
+    "form-data": "^4.0.6",
+    "lodash": "^4.18.1",
+    "mime-types": "^2.1.35",
+    "parse5": "^6.0.1",
+    "reflect-metadata": "^0.2.2",
+    "striptags": "^3.2.0",
+    "twitter-api-v2": "^1.31.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261129.1",
+    "@types/lodash": "^4.17.28",
+    "@types/mime-types": "^3.0.1",
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2",
+    "wrangler": "^4.169.1"
+  },
+  "version": "0.1.0",
+  "license": "AGPL-3.0-only",
+  "scripts": {
+    "dev": "wrangler dev --test-scheduled",
+    "deploy": "wrangler deploy",
+    "build": "wrangler deploy --dry-run --outdir dist",
+    "typecheck": "node upstream/typecheck.mjs",
+    "sync": "node upstream/sync.mjs",
+    "postizez": "node cli/postizez.mjs",
+    "test": "node --import ./test/resolve-ts.mjs --test test/*.test.mjs"
+  },
+  "bin": {
+    "postizez": "cli/postizez.mjs"
+  },
+  "cloudflare": {
+    "bindings": {
+      "ADMIN_TOKEN": {
+        "description": "Optional root password for the dashboard and API. Agents can skip this: `postizez setup` issues per-client tokens instead. Generate with: openssl rand -hex 24"
+      },
+      "FACEBOOK_APP_ID": {
+        "description": "Optional. Meta app ID (Facebook + Instagram). Leave blank to skip."
+      },
+      "FACEBOOK_APP_SECRET": {
+        "description": "Optional. Meta app secret."
+      },
+      "X_API_KEY": {
+        "description": "Optional. X app API key (OAuth 1.0a)."
+      },
+      "X_API_SECRET": {
+        "description": "Optional. X app API key secret."
+      },
+      "REDDIT_CLIENT_ID": {
+        "description": "Optional. Reddit web app client ID."
+      },
+      "REDDIT_CLIENT_SECRET": {
+        "description": "Optional. Reddit web app secret."
+      }
+    }
+  },
+  "description": "Agent-first social post scheduler: Postiz providers on a stateless Cloudflare Worker"
+}

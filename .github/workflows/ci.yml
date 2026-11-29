@@ -1,0 +1,16 @@
+name: ci
+# workflow_dispatch: the upstream bot starts this on its PR branch, because
+# PRs opened with GITHUB_TOKEN don't trigger other workflows by themselves.
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: npm run sync && git diff --exit-code upstream/vendor/   # must match the pinned SHA exactly
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm test

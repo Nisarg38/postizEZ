@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="440" viewBox="0 0 1200 440" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#9ca3af"/>
+    </marker>
+    <linearGradient id="cf" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fbad41"/><stop offset="1" stop-color="#f38020"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="1200" height="440" rx="24" fill="#ffffff"/>
+
+  <!-- Left: your AI -->
+  <text x="160" y="60" text-anchor="middle" font-size="22" font-weight="700" fill="#111827">Your AI</text>
+  <g font-size="18" font-weight="600" fill="#111827">
+    <rect x="50" y="90"  width="220" height="46" rx="12" fill="#f3f4f6"/><text x="160" y="119" text-anchor="middle">Claude Code</text>
+    <rect x="50" y="146" width="220" height="46" rx="12" fill="#f3f4f6"/><text x="160" y="175" text-anchor="middle">Codex</text>
+    <rect x="50" y="202" width="220" height="46" rx="12" fill="#f3f4f6"/><text x="160" y="231" text-anchor="middle">Cursor</text>
+    <rect x="50" y="258" width="220" height="46" rx="12" fill="#f3f4f6"/><text x="160" y="287" text-anchor="middle">Claude</text>
+    <rect x="50" y="314" width="220" height="46" rx="12" fill="#f3f4f6"/><text x="160" y="343" text-anchor="middle">ChatGPT</text>
+  </g>
+
+  <!-- arrows in -->
+  <g stroke="#9ca3af" stroke-width="3" fill="none" marker-end="url(#arrow)">
+    <path d="M280 225 L 420 225"/>
+  </g>
+  <text x="350" y="208" text-anchor="middle" font-size="15" fill="#6b7280">MCP</text>
+
+  <!-- Middle: Cloudflare -->
+  <rect x="430" y="80" width="340" height="290" rx="22" fill="url(#cf)"/>
+  <text x="600" y="132" text-anchor="middle" font-size="30" font-weight="800" fill="#ffffff">postizEZ</text>
+  <text x="600" y="165" text-anchor="middle" font-size="18" fill="#fff7ed">on Cloudflare Workers</text>
+  <rect x="500" y="190" width="200" height="44" rx="22" fill="#ffffff"/>
+  <text x="600" y="219" text-anchor="middle" font-size="20" font-weight="800" fill="#c2410c">$0 · free plan</text>
+  <text x="600" y="272" text-anchor="middle" font-size="16" fill="#fff7ed">schedules · publishes · retries</text>
+  <text x="600" y="298" text-anchor="middle" font-size="16" fill="#fff7ed">no server, no database</text>
+  <text x="600" y="345" text-anchor="middle" font-size="14" fill="#ffedd5">powered by Postiz integrations</text>
+
+  <!-- arrows out -->
+  <g stroke="#9ca3af" stroke-width="3" fill="none" marker-end="url(#arrow)">
+    <path d="M780 225 L 920 225"/>
+  </g>
+
+  <!-- Right: platforms -->
+  <text x="1040" y="60" text-anchor="middle" font-size="22" font-weight="700" fill="#111827">Your accounts</text>
+  <g font-size="18" font-weight="700" fill="#ffffff">
+    <rect x="930" y="110" width="220" height="50" rx="12" fill="#1877f2"/><text x="1040" y="142" text-anchor="middle">Facebook</text>
+    <rect x="930" y="170" width="220" height="50" rx="12" fill="#d62976"/><text x="1040" y="202" text-anchor="middle">Instagram</text>
+    <rect x="930" y="230" width="220" height="50" rx="12" fill="#111111"/><text x="1040" y="262" text-anchor="middle">X</text>
+    <rect x="930" y="290" width="220" height="50" rx="12" fill="#ff4500"/><text x="1040" y="322" text-anchor="middle">Reddit</text>
+  </g>
+
+  <text x="600" y="415" text-anchor="middle" font-size="15" fill="#6b7280">"Post this to Instagram at 9am tomorrow" → done.</text>
+</svg>
