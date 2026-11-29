@@ -25,20 +25,42 @@ export const useSecrets = (fn: () => string[]) => {
   secrets = fn;
 };
 
-/** Cuts a secret out of text, as written and URL- or form-encoded. */
+/**
+ * Cuts a secret out of text, as written and URL- or form-encoded, and the
+ * start of one left at the end of text that was cut short elsewhere.
+ */
 export function cut(text: string, secret: unknown): string {
   if (typeof secret !== 'string' || !secret) return text;
   let out = String(text);
-  for (const form of new Set([secret, encodeURIComponent(secret), new URLSearchParams({ s: secret }).toString().slice(2)])) out = out.split(form).join('…');
+  const forms = new Set([secret]);
+  try {
+    forms.add(encodeURIComponent(secret));
+    forms.add(new URLSearchParams({ s: secret }).toString().slice(2));
+  } catch {
+    // not encodable (a lone surrogate): only the plain form can appear
+  }
+  for (const form of forms) {
+    out = out.split(form).join('…');
+    for (let k = Math.min(form.length - 1, out.length); k >= 3; k--) {
+      if (out.endsWith(form.slice(0, k))) {
+        out = out.slice(0, -k) + '…';
+        break;
+      }
+    }
+  }
   return out;
 }
+
+/** Does any string in this value (tokens, at any depth) contain the secret? */
+const carries = (v: unknown, secret: string): boolean =>
+  typeof v === 'string' ? v.includes(secret) : !!v && typeof v === 'object' && Object.values(v).some((x) => carries(x, secret));
 
 /** Cuts the secret out of a result's diagnostics (ids, URLs and sealed blobs untouched); refuses tokens that carry it. */
 export function clean<R>(r: R, secret: string): R {
   if (!secret || !r || typeof r !== 'object') return r;
   const o: any = r;
   const tokens = o.step?.tokens ?? (typeof o.accessToken === 'string' ? o : o.tokens);
-  if (tokens && JSON.stringify(tokens).includes(secret)) throw new EngineError('platform', 'the platform returned an unexpected token');
+  if (tokens && carries(tokens, secret)) throw new EngineError('platform', 'the platform returned an unexpected token');
   const out = { ...o };
   for (const k of ['error', 'warning']) if (typeof out[k] === 'string') out[k] = cut(out[k], secret);
   if (out.step && typeof out.step.error === 'string') out.step = { ...out.step, error: cut(out.step.error, secret) };

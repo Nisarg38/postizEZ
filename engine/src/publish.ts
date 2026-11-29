@@ -98,7 +98,7 @@ async function settle(
   let wrote = !!o.wrote || sent.okPublishWrites > 0;
   const later = async (retryAfterMs = CHECK_AFTER_MS): Promise<PublishResult> => ({
     status: 'pending',
-    pending: await seal(env.ENGINE_SECRET, 'pending', binding(channel, o.keys), { pendingData: data, ...(wrote ? { wrote } : {}), ...(o.note ? { warning: o.note.slice(0, 500) } : {}) } satisfies Pending, PENDING_TTL_MS),
+    pending: await seal(env.ENGINE_SECRET, 'pending', binding(channel, o.keys), { pendingData: data, ...(wrote ? { wrote } : {}), ...(o.note ? { warning: redact(o.note).slice(0, 500) } : {}) /* redacted now, in this call's scope: a later call may use a rotated secret */ } satisfies Pending, PENDING_TTL_MS),
     retryAfterMs,
   });
   for (let i = 0; i < INLINE_STEPS; i++) {

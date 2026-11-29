@@ -11,7 +11,8 @@
 import { getPdsEndpoint, isValidDidDoc } from '@atproto/common-web';
 import { TwitterApi } from 'twitter-api-v2';
 import { isFacebookReel } from '../../src/platforms/meta-extras';
-import { withDefaults } from '../../src/platforms';
+import { provider, withDefaults } from '../../src/platforms';
+import { detailsOf } from '../../src/platforms/publish';
 import { scoped } from './appkeys';
 import { EngineError } from './errors';
 import { accountOf, publicHost } from './platforms';
@@ -26,8 +27,10 @@ const LINKEDIN_VERSION = '202601';
 const MAX_SEARCH_MS = 7 * 24 * 3600_000;
 /** Clock slack between the caller, the engine and the platform. */
 const SLACK_MS = 60_000;
-/** Bluesky: extra slack for the PDS clock, which sets a post's record key. */
-const BSKY_KEY_SLACK_MS = 10 * 60_000;
+/** Bluesky: slack for the PDS clock, which sets a post's record key. */
+const BSKY_KEY_SLACK_MS = 60 * 60_000;
+/** Bluesky: a PDS whose clock (its Date header) is further off than this cannot prove coverage. */
+const BSKY_MAX_SKEW_MS = 10 * 60_000;
 /** Bluesky text search reads at most this many pages of the repository. */
 const BSKY_PAGES = 3;
 const MAX_HOPS = 3;
@@ -43,9 +46,15 @@ type Answer = { status: number; body: any; json: boolean; hops: number; headers:
 
 const isObj = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);
 const isStr = (v: unknown): v is string => typeof v === 'string' && v.length > 0;
-/** An ISO 8601 date-time with a zone (Graph writes +0000), not anything Date.parse accepts. */
-const isTime = (v: unknown) =>
-  typeof v === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:?\d{2})$/.test(v) && Number.isFinite(Date.parse(v));
+/** An ISO 8601 date-time with a zone (Graph writes +0000) that is a real calendar time, not anything Date.parse accepts. */
+const isTime = (v: unknown) => {
+  const m = typeof v === 'string' ? /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d{1,9})?(Z|[+-](\d{2}):?(\d{2}))$/.exec(v) : null;
+  if (!m) return false;
+  const [y, mo, d, h, mi, se] = m.slice(1, 7).map(Number);
+  const days = new Date(Date.UTC(y, mo, 0)).getUTCDate();
+  const zone = m[8] === 'Z' || (Number(m[9]) <= 14 && Number(m[10]) < 60);
+  return mo >= 1 && mo <= 12 && d >= 1 && d <= days && h < 24 && mi < 60 && se < 60 && zone && Number.isFinite(Date.parse(v as string));
+};
 const JSON_TYPE = /^application\/(?:[a-z0-9!#$&^_.-]+\+)?json[ \t]*(?:;|$)/i;
 
 /**
@@ -155,7 +164,8 @@ export function linkRels(header: string): string[][] {
       }
       if (name.toLowerCase() === 'rel') {
         const these = value.toLowerCase().split(/[ \t]+/).filter(Boolean);
-        if (!these.length) throw bad(); // rel needs a value
+        // rel needs a value: registered relation names, or URIs (RFC 8288 §2.1). Anything else does not parse.
+        if (!these.length || these.some((t) => !/^[a-z][a-z0-9.-]*$/.test(t) && !/^[a-z][a-z0-9+.-]*:\/\/[^\s,"]+$/.test(t))) throw bad();
         rels.push(...these);
       }
     }
@@ -282,6 +292,54 @@ type Item = { text: string; id: string; url?: string; inWindow: boolean };
  * not articles (an article's body is not in the timeline). Without `post` the
  * kind is unknown, so these platforms cannot answer `missing` by text.
  */
+const safePath = (u: string) => {
+  try {
+    return new URL(u).pathname;
+  } catch {
+    return '';
+  }
+};
+
+/** The text as Postiz renders it for this platform before sending (HTML to plain or styled text). */
+function rendered(platform: string, text: string, post?: EnginePost): string {
+  try {
+    const settings = withDefaults(platform, isObj(post?.settings) ? post!.settings : {}) || {};
+    return detailsOf({ id: 'lookup', text, media: [], settings } as any, provider(platform))[0].message;
+  } catch {
+    return text;
+  }
+}
+
+/** Looser form, for "near" matches: compatibility forms (Unicode bold and the like), case and anything but letters and digits removed. */
+const fold = (s: string) => s.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+
+/**
+ * Bluesky: which server the SDK wrote to. It signs in with the app password
+ * (as every publish does) and writes to the PDS in the DID document the login
+ * returns, or to the login server when that document is missing or invalid.
+ * `missing` needs that server to be the one the lookup read.
+ */
+async function writeHostIs(ch: ChannelRef, pds: string): Promise<void> {
+  const d = JSON.parse(accountOf(ch).customInstanceDetails!) as { service: string; identifier: string; password: string };
+  const res = await fetch(`${d.service}/xrpc/com.atproto.server.createSession`, {
+    method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ identifier: d.identifier, password: d.password }),
+  }).catch(() => {
+    throw new Unknown();
+  });
+  if (res.status !== 200 || !JSON_TYPE.test(res.headers.get('content-type') || '')) throw new Unknown(res.status);
+  const session: any = await res.json().catch(() => null);
+  if (!isObj(session) || session.did !== accountOf(ch).internalId) throw new Unknown(200);
+  const endpoint = session.didDoc !== undefined && isValidDidDoc(session.didDoc) ? getPdsEndpoint(session.didDoc) : undefined;
+  let host: string;
+  try {
+    host = new URL(endpoint || d.service).origin;
+  } catch {
+    throw new Unknown(200);
+  }
+  if (host !== pds) throw new Unknown(200);
+}
+
 function listCovers(platform: string, post: EnginePost | undefined): boolean {
   if (platform === 'mastodon' || platform === 'bluesky') return true;
   if (!post || typeof post !== 'object') return false;
@@ -290,7 +348,9 @@ function listCovers(platform: string, post: EnginePost | undefined): boolean {
   if (platform === 'x') return settings.post_type !== 'article';
   if (platform === 'instagram') return settings.post_type !== 'story';
   if (platform === 'facebook') {
-    return settings.post_type !== 'story' && !isFacebookReel('facebook', { media: media as any, settings }) && !media.some((m) => !m || m.type !== 'image');
+    // Postiz picks /videos by the first file's extension, whatever its declared type: every file must be an image by both.
+    const image = (m: any) => !!m && m.type === 'image' && typeof m.url === 'string' && /\.(jpe?g|png|gif|webp)$/i.test(safePath(m.url));
+    return settings.post_type !== 'story' && !isFacebookReel('facebook', { media: media as any, settings }) && media.every(image);
   }
   return false;
 }
@@ -319,15 +379,9 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
           throw new Unknown(200);
         }
         case 'mastodon': {
+          // Mastodon answers the same 404 for a deleted status and for one the token may not see (another
+          // account's private status), and a status id does not say whose it is: by id, live or unknown.
           const r = await get(`${instanceOf(ch)}/api/v1/statuses/${encodeURIComponent(id)}`, { authorization: `Bearer ${token}` });
-          // Documented: 404 {"error":"Record not found"}, also for a status the token may not see. The
-          // owner sees all of their own statuses, so it is proof only once the token is shown to be
-          // this account's (verify_credentials).
-          if (notFound(r, 404) && r.body.error === 'Record not found') {
-            const me = proof(await get(`${instanceOf(ch)}/api/v1/accounts/verify_credentials`, { authorization: `Bearer ${token}` }, false));
-            if (isObj(me) && me.id === a.internalId) return { status: 'missing' };
-            throw new Unknown(200);
-          }
           const s = ok(r);
           if (s.id !== id) throw new Unknown(r.status);
           return live(s.url);
@@ -338,7 +392,10 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
           const pds = await pdsOf(a.internalId);
           const r = await get(`${pds}/xrpc/com.atproto.repo.getRecord?repo=${encodeURIComponent(m[1])}&collection=app.bsky.feed.post&rkey=${encodeURIComponent(m[2])}`, {}, false);
           // Documented: 400 {"error":"RecordNotFound"} from getRecord on the repository's own PDS.
-          if (notFound(r, 400) && r.body.error === 'RecordNotFound') return { status: 'missing' };
+          if (notFound(r, 400) && r.body.error === 'RecordNotFound') {
+            await writeHostIs(ch, pds);
+            return { status: 'missing' };
+          }
           const rec = ok(r);
           if (rec.uri !== id || !isObj(rec.value)) throw new Unknown(r.status);
           return live(`https://bsky.app/profile/${a.internalId}/post/${m[2]}`);
@@ -368,21 +425,38 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
     if ((text === undefined || text === null) && post && typeof post === 'object' && typeof post.text === 'string') text = post.text;
     if (typeof text !== 'string' || !text.trim()) return { status: 'unknown', error: 'pass externalId, or text (and since) to look for the post' };
     const coverable = listCovers(a.platform, post);
-    const want = norm(text);
-    const from = Math.max(Number(since) || 0, Date.now() - MAX_SEARCH_MS) - SLACK_MS;
-    if (!want) return { status: 'unknown', error: 'the text has nothing to match on besides links' };
+    // What was sent is Postiz's rendering of the text (e.g. <strong> as Unicode bold); match on both.
+    const wants = [...new Set([norm(text), norm(rendered(a.platform, text, post))].filter(Boolean))];
+    const loose = [...new Set(wants.map(fold).filter(Boolean))];
+    const now = Date.now();
+    const sinceMs = Number(since);
+    // Absence is proven only for the window the caller asked about: `since` must be given and within reach.
+    const windowOk = Number.isFinite(sinceMs) && sinceMs > 0 && sinceMs >= now - MAX_SEARCH_MS;
+    const from = (windowOk ? sinceMs : Math.max(Number.isFinite(sinceMs) ? sinceMs : 0, now - MAX_SEARCH_MS)) - SLACK_MS;
+    if (!wants.length || !loose.length) return { status: 'unknown', error: 'the text has nothing to match on besides links' };
     const at = (t: string) => Date.parse(t) >= from;
     /**
-     * Live only for exactly one match; several matches (e.g. posts that differ
-     * only in a link) are unknown. Missing only when `covered`: the answer
-     * provably holds every post since `since`.
+     * Live only for exactly one exact match and no other near match; several
+     * are unknown. Missing only when `covered` (the answer provably holds every
+     * post since `since`), when no post comes near the text (case, Unicode
+     * styling, punctuation and either text containing the other all count as
+     * near), and when the kind of post is one the list holds.
      */
     const decide = (items: Item[], covered: boolean): StatusResult => {
-      const hits = items.filter((i) => i.inWindow && norm(i.text) === want);
-      if (hits.length > 1) return { status: 'unknown', error: `${hits.length} posts match this text; check by externalId` };
+      const inWindow = items.filter((i) => i.inWindow);
+      const exact = inWindow.filter((i) => wants.includes(norm(i.text)));
+      const near = inWindow.filter((i) => {
+        const f = fold(norm(i.text));
+        return !!f && loose.some((w) => f === w || (Math.min(f.length, w.length) >= 8 && (f.includes(w) || w.includes(f))));
+      });
+      if (near.length > 1) return { status: 'unknown', error: `${near.length} posts match or nearly match this text; check by externalId` };
+      // Only a list that covers everything since `since` can say "the only one" or "none".
       if (!covered) return { status: 'unknown', error: 'the platform returned only part of the posts since then; check by externalId' };
-      if (!hits.length && !coverable) return { status: 'unknown', error: `no match, but this kind of ${a.platform} post is not in the list the engine searches (pass post, or check by externalId)` };
-      return hits.length === 1 ? live(hits[0].url, hits[0].id) : { status: 'missing' };
+      if (exact.length === 1 && near.length === 1) return live(exact[0].url, exact[0].id);
+      if (near.length) return { status: 'unknown', error: 'a post nearly matches this text; check by externalId' };
+      if (!windowOk) return { status: 'unknown', error: `no match; to rule the post out, pass since (at most ${MAX_SEARCH_MS / 86400_000} days back)` };
+      if (!coverable) return { status: 'unknown', error: `no match, but this kind of ${a.platform} post is not in the list the engine searches (pass post, or check by externalId)` };
+      return { status: 'missing' };
     };
     /** Newest first, as the API orders them: covered when there is no next page, or the last post is older than the window. */
     const byTime = (raw: { text: string; at: string; id: string; url?: string }[], more: boolean): StatusResult => {
@@ -404,9 +478,10 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
       }
       case 'bluesky': {
         // The account's own repository: only its own posts, and no AppView lag. It is ordered by
-        // record key, newest first, and a post's key (a TID) is set when it is written, so the
-        // window is covered once a page reaches a key older than it. createdAt is set by the
-        // client and can be anything, so it never proves coverage.
+        // record key, newest first. Postiz creates posts without a key, so the PDS gives each a TID
+        // of its clock at write time: the window is covered once a page reaches a key older than
+        // it (with an hour of slack, and the PDS clock checked against the engine's). createdAt is
+        // set by whichever client wrote a record, so it never proves coverage.
         const did = a.internalId;
         const pds = await pdsOf(did);
         const floor = tidFloor(from - BSKY_KEY_SLACK_MS);
@@ -414,18 +489,27 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
         let cursor: string | undefined;
         let prev: string | undefined;
         for (let page = 0; page < BSKY_PAGES; page++) {
-          const r = proof(await get(`${pds}/xrpc/com.atproto.repo.listRecords?repo=${encodeURIComponent(did)}&collection=app.bsky.feed.post&limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, {}, false));
+          const answer = await get(`${pds}/xrpc/com.atproto.repo.listRecords?repo=${encodeURIComponent(did)}&collection=app.bsky.feed.post&limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, {}, false);
+          const r = proof(answer);
+          // The PDS clock sets the keys: it must be close to the engine's (its Date header) for keys to bound the window.
+          const pdsNow = Date.parse(answer.headers.get('date') || '');
+          if (!Number.isFinite(pdsNow) || Math.abs(pdsNow - Date.now()) > BSKY_MAX_SKEW_MS) throw new Unknown(200);
           if (!isObj(r) || (r.cursor !== undefined && !isStr(r.cursor)) || (r.cursor && r.cursor === cursor)) throw new Unknown(200);
           for (const rec of list(r.records)) {
             const rkey = isObj(rec) && typeof rec.uri === 'string' && rec.uri.startsWith(`at://${did}/app.bsky.feed.post/`) ? rec.uri.slice(`at://${did}/app.bsky.feed.post/`.length) : '';
             if (!/^[\w~.:-]{1,512}$/.test(rkey) || !isObj(rec.value) || typeof rec.value.text !== 'string' || !isTime(rec.value.createdAt)) throw new Unknown(200);
             if (prev !== undefined && !(rkey < prev)) throw new Unknown(200); // not in the documented order
             prev = rkey;
-            // The window is judged by key alone: the engine's post got its key from the PDS when it was written.
-            items.push({ text: rec.value.text, id: rec.uri, url: `https://bsky.app/profile/${did}/post/${rkey}`, inWindow: rkey >= floor });
+            // In the window by key (the PDS gave the engine's post its key when writing it) or by createdAt
+            // (the engine set it): either counts, so a match is never discarded on one clock alone.
+            items.push({ text: rec.value.text, id: rec.uri, url: `https://bsky.app/profile/${did}/post/${rkey}`, inWindow: rkey >= floor || at(rec.value.createdAt) });
           }
-          if (!r.cursor) return decide(items, true); // the whole repository
-          if (prev !== undefined && prev < floor) return decide(items, true); // past the window, by key
+          const end = !r.cursor || (prev !== undefined && prev < floor); // the whole repository, or past the window by key
+          if (end) {
+            const res = decide(items, true);
+            if (res.status === 'missing') await writeHostIs(ch, pds);
+            return res;
+          }
           cursor = r.cursor;
         }
         return decide(items, false);

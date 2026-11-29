@@ -22,7 +22,7 @@ const rejects = async (p, code) => {
     return true;
   });
 };
-const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', date: new Date().toUTCString() } });
 const text = (body, status = 200) => new Response(body, { status, headers: { 'content-type': 'text/plain' } });
 const APP = 'https://app.example.com';
 const redirect = (p) => `${APP}/integrations/social/${p}`;
@@ -312,6 +312,8 @@ const mastoMe = (id = '1099') => route(/GET https:\/\/social\.example\.org\/api\
 const plc = (pds = 'https://bsky.social', did = 'did:plc:me') =>
   route(new RegExp(`GET https://plc\\.directory/${did.replace(/[.:]/g, (c) => `\\${c}`)}$`), () =>
     json({ id: did, service: [{ id: '#atproto_pds', type: 'AtprotoPersonalDataServer', serviceEndpoint: pds }] }));
+/** A DID document naming `pds` as the account's PDS, as createSession returns it. */
+const didDoc = (pds, did = 'did:plc:me') => ({ id: did, service: [{ id: '#atproto_pds', type: 'AtprotoPersonalDataServer', serviceEndpoint: pds }] });
 const bskyLogin = () => {
   route(/POST https:\/\/bsky\.social\/xrpc\/com\.atproto\.server\.createSession/, () => json({ accessJwt: 'a', refreshJwt: 'r', handle: 'me.bsky.social', did: 'did:plc:me', active: true }));
 };
@@ -446,7 +448,8 @@ test('checkStatus: by id, by text, and unknown', async () => {
   route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/556/, () => json({ error: 'Record not found' }, 404));
   mastoMe();
   assert.deepEqual(await e.checkStatus({ channel: masto, externalId: '555' }), { status: 'live', url: 'https://social.example.org/@tester/555' });
-  assert.deepEqual(await e.checkStatus({ channel: masto, externalId: '556' }), { status: 'missing' });
+  // A Mastodon 404 is also its answer for a status the token cannot see: never proof.
+  assert.deepEqual(await e.checkStatus({ channel: masto, externalId: '556' }), { status: 'unknown', error: 'mastodon lookup failed (HTTP 404)' });
 
   const now = new Date().toISOString(); // newest first, as Mastodon orders them
   route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses/, () => json([
@@ -458,6 +461,7 @@ test('checkStatus: by id, by text, and unknown', async () => {
 
   // Bluesky asks the account's own server (no AppView lag).
   plc();
+  bskyLogin();
   route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.getRecord\?.*rkey=3kzz/, () => json({ error: 'RecordNotFound', message: 'Could not locate record' }, 400));
   route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.getRecord\?.*rkey=3kok/, () => json({ uri: 'at://did:plc:me/app.bsky.feed.post/3kok', value: { text: 'hi' } }));
   assert.deepEqual(await e.checkStatus({ channel: bsky, externalId: 'at://did:plc:me/app.bsky.feed.post/3kzz' }), { status: 'missing' });
@@ -474,7 +478,7 @@ test('checkStatus: by id, by text, and unknown', async () => {
 
   const li = await e.checkStatus({ channel: { platform: 'linkedin', externalId: 'abc', tokens: { accessToken: 't' } }, text: 'hello' });
   assert.equal(li.status, 'unknown');
-  assert.equal(requests.filter((r) => r.method !== 'GET').length, 0, 'checkStatus never writes');
+  assert.equal(requests.filter((r) => r.method !== 'GET' && !/createSession$/.test(r.url)).length, 0, 'checkStatus never writes (Bluesky signs in, to learn its write server)');
 });
 
 // ── refreshToken ─────────────────────────────────────────────────────────────
@@ -846,13 +850,12 @@ test('lookups: ambiguous HTTP and provider errors are unknown, never missing', a
   assert.deepEqual(await engine().checkStatus({ channel: xch, externalId: '114' }), { status: 'live', url: 'https://x.com/i/status/114' });
   // The documented answers still are missing.
   route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/558/, () => json({ error: 'Record not found' }, 404));
-  mastoMe('someone-else');
-  await unknown({ channel: masto, externalId: '558' }, 'the token is not this account\'s: the 404 may be a status it cannot see');
   mastoMe();
-  assert.deepEqual(await engine().checkStatus({ channel: masto, externalId: '558' }), { status: 'missing' });
+  await unknown({ channel: masto, externalId: '558' }, 'Mastodon\'s 404, even for the account\'s own token: the id may be another account\'s private status');
+  bskyLogin();
   route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.getRecord\?.*rkey=agone/, () => json({ error: 'RecordNotFound', message: 'Could not locate record' }, 400));
   assert.deepEqual(await engine().checkStatus({ channel: bsky, externalId: 'at://did:plc:me/app.bsky.feed.post/agone' }), { status: 'missing' });
-  assert.equal(requests.filter((r) => r.method !== 'GET').length, 0);
+  assert.equal(requests.filter((r) => r.method !== 'GET' && !/createSession$/.test(r.url)).length, 0);
 });
 
 test('Bluesky lookups ask the PDS in the DID document, not the login server', async () => {
@@ -860,12 +863,23 @@ test('Bluesky lookups ask the PDS in the DID document, not the login server', as
   plc('https://pds.example.net');
   route(/GET https:\/\/pds\.example\.net\/xrpc\/com\.atproto\.repo\.getRecord\?.*rkey=3kok/, () => json(rec('3kok', 'hi')));
   route(/GET https:\/\/pds\.example\.net\/xrpc\/com\.atproto\.repo\.getRecord\?.*rkey=3kzz/, () => json({ error: 'RecordNotFound' }, 400));
-  route(/login\.example\.com/, () => json({ error: 'RecordNotFound' }, 400));
+  route(/login\.example\.com\/xrpc\/com\.atproto\.repo/, () => json({ error: 'RecordNotFound' }, 400));
+  // The login returns the DID document the SDK then writes by: the same PDS.
+  route(/POST https:\/\/login\.example\.com\/xrpc\/com\.atproto\.server\.createSession/, () => json({ accessJwt: 'a', refreshJwt: 'r', handle: 'me.bsky.social', did: 'did:plc:me', didDoc: didDoc('https://pds.example.net') }));
   assert.deepEqual(await engine().checkStatus({ channel: moved, externalId: 'at://did:plc:me/app.bsky.feed.post/3kok' }), { status: 'live', url: 'https://bsky.app/profile/did:plc:me/post/3kok' });
   assert.deepEqual(await engine().checkStatus({ channel: moved, externalId: 'at://did:plc:me/app.bsky.feed.post/3kzz' }), { status: 'missing' });
   route(/GET https:\/\/pds\.example\.net\/xrpc\/com\.atproto\.repo\.listRecords/, () => json({ records: [rec(tid(Date.now()), 'Hello')] }));
   assert.equal((await engine().checkStatus({ channel: moved, text: 'Hello', since: since() })).status, 'live');
-  assert.equal(requests.filter((r) => /login\.example\.com/.test(r.url)).length, 0, 'the login server is never asked');
+  assert.equal(requests.filter((r) => /login\.example\.com\/xrpc\/com\.atproto\.repo/.test(r.url)).length, 0, 'the login server\'s repository is never read');
+
+  // The login's DID document (what the SDK wrote by) names another server: unknown, not missing.
+  route(/POST https:\/\/login\.example\.com\/xrpc\/com\.atproto\.server\.createSession/, () => json({ accessJwt: 'a', refreshJwt: 'r', did: 'did:plc:me', didDoc: didDoc('https://old.example.net') }));
+  assert.equal((await engine().checkStatus({ channel: moved, externalId: 'at://did:plc:me/app.bsky.feed.post/3kzz' })).status, 'unknown', 'session and directory disagree');
+  // No DID document at login: the SDK writes to the login server, which is not where the directory points.
+  route(/POST https:\/\/login\.example\.com\/xrpc\/com\.atproto\.server\.createSession/, () => json({ accessJwt: 'a', refreshJwt: 'r', did: 'did:plc:me' }));
+  assert.equal((await engine().checkStatus({ channel: moved, externalId: 'at://did:plc:me/app.bsky.feed.post/3kzz' })).status, 'unknown', 'the SDK would have written to the login server');
+  route(/POST https:\/\/login\.example\.com\/xrpc\/com\.atproto\.server\.createSession/, () => json({ error: 'AuthenticationRequired' }, 401));
+  assert.equal((await engine().checkStatus({ channel: moved, externalId: 'at://did:plc:me/app.bsky.feed.post/3kzz' })).status, 'unknown', 'the login failed');
 
   // No authoritative host: unknown.
   const plcDoc = (doc, status = 200) => route(/GET https:\/\/plc\.directory\//, () => json(doc, status));
@@ -961,7 +975,8 @@ test('Bluesky by text: coverage comes from the record keys, not createdAt, withi
   reset();
   plc();
   route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.listRecords/, (r) => json(pages[query(r.url).cursor ? Number(query(r.url).cursor) : 0]));
-  pages[0] = { records: [rec(tid(now - 1000), 'Other'), rec(tid(now - 3600_000), 'Hello', new Date(now).toISOString())], cursor: '1' };
+  bskyLogin();
+  pages[0] = { records: [rec(tid(now - 1000), 'Other'), rec(tid(now - 3 * 3600_000), 'Hello', new Date(now - 3 * 3600_000).toISOString())], cursor: '1' };
   assert.equal((await engine().checkStatus({ channel: bsky, text: 'Never', since: now - 60_000 })).status, 'missing');
   assert.equal(requests.filter((r) => /listRecords/.test(r.url)).length, 1);
 
@@ -1299,6 +1314,7 @@ test('by text, missing needs a kind of post that is in the searched list', async
 test('Bluesky: the DID document must pass the SDK\'s checks; keys get clock slack', async () => {
   const doc = (extra) => route(/GET https:\/\/plc\.directory\//, () => json({ id: 'did:plc:me', service: [{ id: '#atproto_pds', type: 'AtprotoPersonalDataServer', serviceEndpoint: 'https://pds.example.net' }], ...extra }));
   route(/pds\.example\.net\/xrpc\/com\.atproto\.repo\.getRecord/, () => json({ error: 'RecordNotFound' }, 400));
+  route(/POST https:\/\/bsky\.social\/xrpc\/com\.atproto\.server\.createSession/, () => json({ accessJwt: 'a', refreshJwt: 'r', did: 'did:plc:me', didDoc: didDoc('https://pds.example.net') }));
   const ask = () => engine().checkStatus({ channel: bsky, externalId: 'at://did:plc:me/app.bsky.feed.post/3k' });
   doc({ alsoKnownAs: 'not-a-list' });
   assert.equal((await ask()).status, 'unknown', 'a document the SDK would reject (so it would write to the login server)');
@@ -1311,8 +1327,16 @@ test('Bluesky: the DID document must pass the SDK\'s checks; keys get clock slac
   reset();
   plc();
   const now = Date.now();
-  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.listRecords/, () => json({ records: [rec(tid(now - 5 * 60_000), 'Hello'), rec(tid(now - 3600_000), 'Old')], cursor: 'c' }));
-  assert.equal((await engine().checkStatus({ channel: bsky, text: 'Hello', since: now })).status, 'live');
+  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.listRecords/, () => json({ records: [rec(tid(now - 30 * 60_000), 'Hello', new Date(now - 30 * 60_000).toISOString()), rec(tid(now - 3 * 3600_000), 'Old')], cursor: 'c' }));
+  assert.equal((await engine().checkStatus({ channel: bsky, text: 'Hello', since: now })).status, 'live', 'a PDS clock half an hour behind');
+  // A PDS whose Date header is far from the engine's clock cannot prove coverage by key.
+  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.listRecords/, () => new Response(JSON.stringify({ records: [rec(tid(now - 3 * 3600_000), 'Old')] }), { headers: { 'content-type': 'application/json', date: new Date(now - 3600_000).toUTCString() } }));
+  bskyLogin();
+  assert.equal((await engine().checkStatus({ channel: bsky, text: 'Hello', since: now - 60_000 })).status, 'unknown', 'clock an hour off');
+  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.listRecords/, () => new Response(JSON.stringify({ records: [rec(tid(now - 3 * 3600_000), 'Old')] }), { headers: { 'content-type': 'application/json' } }));
+  assert.equal((await engine().checkStatus({ channel: bsky, text: 'Hello', since: now - 60_000 })).status, 'unknown', 'no Date header');
+  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.listRecords/, () => json({ records: [rec(tid(now - 3 * 3600_000), 'Old')] }));
+  assert.equal((await engine().checkStatus({ channel: bsky, text: 'Hello', since: now - 60_000 })).status, 'missing');
 });
 
 test('per-call app: null is not "none", and secrets that could change a URL are refused', async () => {
@@ -1358,4 +1382,75 @@ test('per-call app: a pending blob follows the client id, so a rotated secret ca
   assert.equal(r.status, 'pending');
   const rotated = { clientId: META_A.clientId, clientSecret: 'metaArotatedSecret01' };
   assert.equal((await engine().continuePublish({ channel: page, pending: r.pending, app: rotated })).status, 'published');
+});
+
+// ── Regressions from the third review ────────────────────────────────────────
+
+test('text lookups: malformed relations, impossible dates, video files, and the window asked for', async () => {
+  const page = (body, link) => route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses\?limit/, () => new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json', ...(link ? { link } : {}) } }));
+  const ask = (extra = {}) => engine().checkStatus({ channel: masto, text: 'Hello', since: since(), ...extra });
+  page([], '<https://s/n>; rel="next,prev"');
+  assert.equal((await ask()).status, 'unknown', 'rel="next,prev" does not parse');
+  page([{ id: '1', content: '<p>Other</p>', created_at: '2026-11-31T00:00:00Z' }]);
+  assert.equal((await ask()).status, 'unknown', 'November 31st');
+  page([]);
+  assert.equal((await ask()).status, 'missing', 'an empty, complete list');
+  assert.equal((await ask({ since: Date.now() - 9 * 86400_000 })).status, 'unknown', 'a window older than the engine can search');
+  assert.equal((await ask({ since: undefined })).status, 'unknown', 'no since: the post may be older');
+
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1\/posts/, () => json({ data: [] }));
+  const fbAsk = (media) => engine().checkStatus({ channel: fb, since: since(), post: { text: 'Hello', media, settings: { as_reel: false } } });
+  assert.equal((await fbAsk([{ type: 'image', url: 'https://cdn.example.com/clip.mp4' }])).status, 'unknown', 'declared an image, but Postiz posts an .mp4 as a video');
+  assert.equal((await fbAsk([{ type: 'image', url: 'https://cdn.example.com/photo' }])).status, 'unknown', 'no image extension');
+  assert.equal((await fbAsk([{ type: 'image', url: 'https://cdn.example.com/photo.png?x=1' }])).status, 'missing');
+});
+
+test('text lookups match what Postiz sent, and near matches are never "missing"', async () => {
+  const page = (content) => route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses\?limit/, () => json([{ id: '9', content, created_at: new Date().toISOString(), url: 'u9' }]));
+  // Postiz turns <strong> into Unicode bold before posting.
+  page('<p>𝗛𝗲𝗹𝗹𝗼 there</p>');
+  assert.deepEqual(await engine().checkStatus({ channel: masto, text: '<p><strong>Hello</strong> there</p>', since: since() }), { status: 'live', externalId: '9', url: 'u9' });
+  for (const [content, why] of [['<p>hello THERE!</p>', 'case and punctuation'], ['<p>Hello there, and more besides</p>', 'a longer text containing it'], ['<p>𝐇𝐞𝐥𝐥𝐨 there</p>', 'other Unicode styling']]) {
+    page(content);
+    assert.equal((await engine().checkStatus({ channel: masto, text: 'Hello there', since: since() })).status, 'unknown', why);
+  }
+});
+
+test('per-call app: secrets cut at a truncation boundary, inside tokens, in carried warnings, and malformed input', async () => {
+  // X's error carries the platform's body, cut at 2000 characters: wherever the cut falls, no start of the secret is left.
+  for (const pad of [1940, 1945, 1950, 1955, 1960]) {
+    reset();
+    route(/POST https:\/\/api\.(twitter|x)\.com\/2\/tweets/, () => json({ title: 'Forbidden', detail: `${'y'.repeat(pad)}${APP_A.clientSecret}${'z'.repeat(40)}` }, 403));
+    const r = await engine().publish({ channel: xch, post: { text: 'hi' }, app: APP_A });
+    assert.equal(r.status, 'failed');
+    for (let k = 3; k <= APP_A.clientSecret.length; k++) assert.ok(!r.error.includes(APP_A.clientSecret.slice(0, k) + 'z') && !r.error.endsWith(APP_A.clientSecret.slice(0, k)), `pad ${pad}, ${k} characters`);
+  }
+
+  // A LinkedIn secret with JSON-escaped characters, inside a returned token: refused.
+  reset();
+  const LI = { clientId: 'liClient01', clientSecret: 'li"Secret\\value1' };
+  route(/POST https:\/\/www\.linkedin\.com\/oauth\/v2\/accessToken/, () => json({ access_token: `t-${LI.clientSecret}`, expires_in: 3600 }));
+  route(/GET https:\/\/api\.linkedin\.com\/v2\/(userinfo|me)/, () => json({ sub: 's', name: 'n', vanityName: 'v' }));
+  await rejects(engine().refreshToken({ channel: { ...li, tokens: { accessToken: 'old', refreshToken: 'rt' } }, app: LI }), 'platform');
+
+  // A Reel cover warning that echoes the secret is redacted when sealed: continuing with a rotated secret does not bring it back.
+  reset();
+  const page = { platform: 'facebook', externalId: '1234567', tokens: { accessToken: 'page' } };
+  route(/POST https:\/\/graph\.facebook\.com\/v[\d.]+\/1234567\/video_reels/, (r) => (form(r.body).upload_phase === 'start' ? json({ video_id: '7654321', upload_url: 'https://rupload.facebook.com/video-upload/v25.0/7654321' }) : json({ success: true })));
+  route(/POST https:\/\/rupload\.facebook\.com\//, () => json({ success: true }));
+  route(/GET https:\/\/cdn\.example\.com\/cover\.jpg/, () => new Response(new Uint8Array(8), { headers: { 'content-type': 'image/jpeg' } }));
+  route(/POST https:\/\/graph\.facebook\.com\/v[\d.]+\/7654321\/thumbnails/, () => json({ error: { message: `app ${META_A.clientSecret} may not set covers`, code: 100 } }, 400));
+  let reads = 0;
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/7654321\?/, () => (++reads === 1
+    ? json({ status: { video_status: 'processing', publishing_phase: { status: 'not_started' } }, published: false })
+    : json({ status: { video_status: 'ready', processing_phase: { status: 'complete' }, publishing_phase: { status: 'complete' } }, published: true })));
+  const r = await engine().publish({ channel: page, post: { text: 'reel', media: [{ url: 'https://cdn.example.com/v.mp4', type: 'video', thumbnail: 'https://cdn.example.com/cover.jpg' }] }, app: META_A });
+  assert.equal(r.status, 'pending');
+  const done = await engine().continuePublish({ channel: page, pending: r.pending, app: { clientId: META_A.clientId, clientSecret: 'metaArotatedSecret01' } });
+  assert.equal(done.status, 'published');
+  assert.match(done.warning, /cover not set/);
+  assert.ok(!done.warning.includes(META_A.clientSecret), done.warning);
+
+  // A malformed secret (a lone surrogate) is refused as invalid, not a crash.
+  assert.equal((await engine().publish({ channel: xch, post: { text: 'hi' }, app: { clientId: 'appAid0001', clientSecret: 'abc\ud800defghijklmnopq' } })).code, 'invalid');
 });
