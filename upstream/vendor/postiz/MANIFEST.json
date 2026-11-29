@@ -1,7 +1,7 @@
 {
   "repo": "https://github.com/gitroomhq/postiz-app.git",
-  "tag": "v2.26.0",
-  "sha": "132859f32d854830ce44b509da87409c3ec10a77",
+  "tag": "v2.25.3",
+  "sha": "a5affe62c74e39c1e7ac960d50d8418b807d532c",
   "files": [
     "libraries/helpers/src/decorators/plug.decorator.ts",
     "libraries/helpers/src/decorators/post.plug.ts",
