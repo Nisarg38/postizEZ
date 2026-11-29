@@ -47,10 +47,14 @@ Post statuses: `queue` → `pending` (the platform is still processing it) → `
 
 | Platform | Example |
 |---|---|
-| Facebook | `{"post_type": "post"}` (default), or `"story"` |
-| Instagram | `{"post_type": "post"}` (default), or `"story"`. A single video posts as a Reel |
+| Facebook | `{"post_type": "post"}` (default), or `"story"`. Optional: `"title"` for a video, `"url"` for a link preview card on a text post |
+| Instagram | `{"post_type": "post"}` (default), or `"story"`. A single video posts as a Reel. Optional: `"collaborators": [{"label": "username"}]` (up to 3), and for a single video `"is_trial_reel": true` with `"graduation_strategy": "MANUAL"` or `"SS_PERFORMANCE"` (shown to non-followers first) |
 | X | `{"who_can_reply_post": "everyone"}` (default), or `following`, `mentionedUsers`, `subscribers`, `verified` |
 | Reddit (required) | `{"subreddit": [{"value": {"subreddit": "test", "title": "Hello", "type": "self", "is_flair_required": false}}]}` |
+
+## What the platforms' APIs can't do
+
+Business Suite features that Meta's own APIs don't offer, so no scheduler can: sharing a reel to the story, adding licensed music, editing an Instagram caption after posting, and deleting an Instagram post. Video posts carry no Meta closed captions or Meta AI translation; burn captions into the video.
 
 ## Limits
 

@@ -57,7 +57,7 @@ const postInput: Schema = {
   settings: {
     type: 'object',
     description:
-      'Platform options, passed to Postiz unchanged. reddit (required): {subreddit:[{value:{subreddit,title,type:"self"|"link"|"media",is_flair_required:false}}]}; facebook: {post_type:"post"|"story"}; instagram: {post_type:"post"|"story"} (default "post"); x: {who_can_reply_post:"everyone"|"following"|"mentionedUsers"|"subscribers"|"verified"} (default "everyone")',
+      'Platform options, passed to Postiz unchanged. reddit (required): {subreddit:[{value:{subreddit,title,type:"self"|"link"|"media",is_flair_required:false}}]}; facebook: {post_type:"post"|"story", title (video title), url (link preview card, text posts)}; instagram: {post_type:"post"|"story"} (default "post"), collaborators:[{label:"username"}] (up to 3), is_trial_reel:true + graduation_strategy:"MANUAL"|"SS_PERFORMANCE" (single video only); x: {who_can_reply_post:"everyone"|"following"|"mentionedUsers"|"subscribers"|"verified"} (default "everyone")',
   },
   idempotencyKey: {
     type: 'string',
