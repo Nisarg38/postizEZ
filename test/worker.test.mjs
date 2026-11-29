@@ -186,3 +186,15 @@ test('expired or unknown connect links are refused', async () => {
   const r = await call('/connect/facebook?ticket=000000000000000000000000', { method: 'GET', token: null });
   assert.equal(r.status, 410);
 });
+
+test('Meta extras: tag settings are validated, and edit_published needs a live Facebook post', async () => {
+  const bad = await api('schedule', { account: 'instagram:2', text: 'x', media: [{ url: 'https://example.com/a.jpg' }], settings: { location_id: 'Mumbai' }, at: '2099-01-01T00:00:00Z' });
+  assert.equal(bad.status, 400);
+  assert.match(bad.json.error, /location_id/);
+  const ok = await api('schedule', { account: 'facebook:1', text: 'hi', settings: { place: '987654' }, at: '2099-01-01T00:00:00Z' });
+  assert.equal(ok.status, 200);
+  const edit = await api('editPublished', { id: ok.json.id, text: 'new' });
+  assert.equal(edit.status, 409, 'a scheduled post is not live yet');
+  const tools = (await mcp('tools/list')).json.result.tools.map((t) => t.name);
+  assert.ok(tools.includes('edit_published'));
+});
