@@ -124,10 +124,9 @@ export interface Engine {
   /**
    * After an unclear failure: is the post live on the platform? Read-only. `app` (added).
    * `post` (added): the post as it was passed to publish (its text is used when `text` is left
-   * out). By text, X, Facebook and Instagram answer `missing` only when `post` shows a kind of
-   * post that is in the list the engine searches (not a story, an X article, or a Facebook video
-   * or Reel); otherwise no match is `unknown`. By text, `missing` also needs `since` (at most
-   * 7 days back). Mastodon by id answers live or unknown. See docs/engine.md#checking-a-post.
+   * out). By text the answer is live or unknown, never missing; X, Facebook and Instagram need
+   * `post` to know the list holds that kind of post (not a story, an X article, or a Facebook
+   * video or Reel). `missing` comes only by externalId, for X and Bluesky. See docs/engine.md#checking-a-post.
    */
   checkStatus(req: { channel: ChannelRef; externalId?: string; text?: string; since?: number; post?: EnginePost; app?: AppCredentials }): Promise<StatusResult>;
   /** Returns new tokens; the app re-encrypts and stores them. Throws EngineError "reconnect" when the platform has no refresh. `app` (added). */

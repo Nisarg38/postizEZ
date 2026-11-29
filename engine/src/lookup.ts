@@ -4,10 +4,12 @@
 //
 // `missing` tells the caller the post is NOT live, and the caller may then post
 // again. So `missing` comes only from a single-post endpoint's documented
-// not-found answer, or from a complete, validated list that provably covers
-// the search window. Everything else (errors, redirects, malformed or partial
-// answers, ambiguous not-found errors) is `unknown`, with a fixed diagnostic
-// (platform and HTTP status), never the platform's own text.
+// not-found answer (X, Bluesky). A search by text can find a post (`live`), but
+// never proves one absent: what a platform shows is not always the text that
+// was sent (mentions, links, styling), so no match is `unknown`. Everything else
+// (errors, redirects, malformed or partial answers, ambiguous not-found errors)
+// is `unknown` too, with a fixed diagnostic (platform and HTTP status), never
+// the platform's own text.
 import { getPdsEndpoint, isValidDidDoc } from '@atproto/common-web';
 import { TwitterApi } from 'twitter-api-v2';
 import { isFacebookReel } from '../../src/platforms/meta-extras';
@@ -165,7 +167,7 @@ export function linkRels(header: string): string[][] {
       if (name.toLowerCase() === 'rel') {
         const these = value.toLowerCase().split(/[ \t]+/).filter(Boolean);
         // rel needs a value: registered relation names, or URIs (RFC 8288 §2.1). Anything else does not parse.
-        if (!these.length || these.some((t) => !/^[a-z][a-z0-9.-]*$/.test(t) && !/^[a-z][a-z0-9+.-]*:\/\/[^\s,"]+$/.test(t))) throw bad();
+        if (!these.length || these.some((t) => !/^[a-z][a-z0-9.-]*$/.test(t) && !/^[a-z][a-z0-9+.-]*:[^\s,"]+$/.test(t))) throw bad();
         rels.push(...these);
       }
     }
@@ -285,12 +287,12 @@ const graphToken = (ch: ChannelRef) => (ch.platform === 'instagram' ? ch.tokens.
 type Item = { text: string; id: string; url?: string; inWindow: boolean };
 
 /**
- * Can a list search on this platform prove that this post is absent? Only for
- * kinds of post that appear in the list the engine reads: Facebook Page posts
- * (/posts holds no stories, and Reels and videos are not known to be in it),
- * Instagram feed posts and Reels (/media holds no stories), X posts that are
- * not articles (an article's body is not in the timeline). Without `post` the
- * kind is unknown, so these platforms cannot answer `missing` by text.
+ * Is this kind of post in the list the engine searches, so that a match there
+ * is this post (and not, say, a feed post with a Story's caption)? Facebook
+ * Page posts (/posts holds no stories, and Reels and videos are not known to be
+ * in it), Instagram feed posts and Reels (/media holds no stories), X posts
+ * that are not articles. Without `post` the kind is unknown: X, Facebook and
+ * Instagram then answer `unknown` by text.
  */
 const safePath = (u: string) => {
   try {
@@ -323,7 +325,7 @@ async function writeHostIs(ch: ChannelRef, pds: string): Promise<void> {
   const d = JSON.parse(accountOf(ch).customInstanceDetails!) as { service: string; identifier: string; password: string };
   const res = await fetch(`${d.service}/xrpc/com.atproto.server.createSession`, {
     method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ identifier: d.identifier, password: d.password }),
+    body: JSON.stringify({ identifier: String(d.identifier || '').trim().replace(/^@/, ''), password: d.password }), // as Postiz signs in
   }).catch(() => {
     throw new Unknown();
   });
@@ -348,8 +350,9 @@ function listCovers(platform: string, post: EnginePost | undefined): boolean {
   if (platform === 'x') return settings.post_type !== 'article';
   if (platform === 'instagram') return settings.post_type !== 'story';
   if (platform === 'facebook') {
-    // Postiz picks /videos by the first file's extension, whatever its declared type: every file must be an image by both.
-    const image = (m: any) => !!m && m.type === 'image' && typeof m.url === 'string' && /\.(jpe?g|png|gif|webp)$/i.test(safePath(m.url));
+    // Postiz picks /videos when ".mp4" appears anywhere in the first file's URL, whatever its declared type:
+    // every file must be an image by declared type and by its path, with no video extension anywhere in the URL.
+    const image = (m: any) => !!m && m.type === 'image' && typeof m.url === 'string' && /\.(jpe?g|png|gif|webp)$/i.test(safePath(m.url)) && !/\.(mp4|mov|m4v|webm|avi|mkv)/i.test(m.url);
     return settings.post_type !== 'story' && !isFacebookReel('facebook', { media: media as any, settings }) && media.every(image);
   }
   return false;
@@ -430,33 +433,30 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
     const loose = [...new Set(wants.map(fold).filter(Boolean))];
     const now = Date.now();
     const sinceMs = Number(since);
-    // Absence is proven only for the window the caller asked about: `since` must be given and within reach.
-    const windowOk = Number.isFinite(sinceMs) && sinceMs > 0 && sinceMs >= now - MAX_SEARCH_MS;
-    const from = (windowOk ? sinceMs : Math.max(Number.isFinite(sinceMs) ? sinceMs : 0, now - MAX_SEARCH_MS)) - SLACK_MS;
+    // The window: since (no later than now, no earlier than the engine searches), less clock slack.
+    const from = Math.min(Math.max(Number.isFinite(sinceMs) ? sinceMs : 0, now - MAX_SEARCH_MS), now) - SLACK_MS;
     if (!wants.length || !loose.length) return { status: 'unknown', error: 'the text has nothing to match on besides links' };
     const at = (t: string) => Date.parse(t) >= from;
     /**
-     * Live only for exactly one exact match and no other near match; several
-     * are unknown. Missing only when `covered` (the answer provably holds every
-     * post since `since`), when no post comes near the text (case, Unicode
-     * styling, punctuation and either text containing the other all count as
-     * near), and when the kind of post is one the list holds.
+     * Live only for exactly one exact match and no other near match, in a list
+     * that covers everything since `since` and is where this kind of post
+     * appears. A near match (case, Unicode styling, punctuation, either text
+     * containing the other) makes it unknown. No match is unknown too: a text
+     * search never proves a post absent.
      */
     const decide = (items: Item[], covered: boolean): StatusResult => {
+      if (!coverable) return { status: 'unknown', error: `pass post: this kind of ${a.platform} post may not be in the list the engine searches; or check by externalId` };
       const inWindow = items.filter((i) => i.inWindow);
       const exact = inWindow.filter((i) => wants.includes(norm(i.text)));
       const near = inWindow.filter((i) => {
         const f = fold(norm(i.text));
-        return !!f && loose.some((w) => f === w || (Math.min(f.length, w.length) >= 8 && (f.includes(w) || w.includes(f))));
+        return !!f && loose.some((w) => f === w || f.includes(w) || w.includes(f));
       });
       if (near.length > 1) return { status: 'unknown', error: `${near.length} posts match or nearly match this text; check by externalId` };
-      // Only a list that covers everything since `since` can say "the only one" or "none".
       if (!covered) return { status: 'unknown', error: 'the platform returned only part of the posts since then; check by externalId' };
       if (exact.length === 1 && near.length === 1) return live(exact[0].url, exact[0].id);
       if (near.length) return { status: 'unknown', error: 'a post nearly matches this text; check by externalId' };
-      if (!windowOk) return { status: 'unknown', error: `no match; to rule the post out, pass since (at most ${MAX_SEARCH_MS / 86400_000} days back)` };
-      if (!coverable) return { status: 'unknown', error: `no match, but this kind of ${a.platform} post is not in the list the engine searches (pass post, or check by externalId)` };
-      return { status: 'missing' };
+      return { status: 'unknown', error: 'no post since then matches this text, but a search by text cannot prove a post is absent; check by externalId' };
     };
     /** Newest first, as the API orders them: covered when there is no next page, or the last post is older than the window. */
     const byTime = (raw: { text: string; at: string; id: string; url?: string }[], more: boolean): StatusResult => {
@@ -479,9 +479,8 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
       case 'bluesky': {
         // The account's own repository: only its own posts, and no AppView lag. It is ordered by
         // record key, newest first. Postiz creates posts without a key, so the PDS gives each a TID
-        // of its clock at write time: the window is covered once a page reaches a key older than
-        // it (with an hour of slack, and the PDS clock checked against the engine's). createdAt is
-        // set by whichever client wrote a record, so it never proves coverage.
+        // of its clock at write time: no other match can follow once a page reaches a key older than
+        // the window (with an hour of slack, and the PDS clock checked against the engine's).
         const did = a.internalId;
         const pds = await pdsOf(did);
         const floor = tidFloor(from - BSKY_KEY_SLACK_MS);
@@ -500,16 +499,11 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
             if (!/^[\w~.:-]{1,512}$/.test(rkey) || !isObj(rec.value) || typeof rec.value.text !== 'string' || !isTime(rec.value.createdAt)) throw new Unknown(200);
             if (prev !== undefined && !(rkey < prev)) throw new Unknown(200); // not in the documented order
             prev = rkey;
-            // In the window by key (the PDS gave the engine's post its key when writing it) or by createdAt
-            // (the engine set it): either counts, so a match is never discarded on one clock alone.
-            items.push({ text: rec.value.text, id: rec.uri, url: `https://bsky.app/profile/${did}/post/${rkey}`, inWindow: rkey >= floor || at(rec.value.createdAt) });
+            // In the window by createdAt, which the engine set when it published (keys only bound the scan).
+            items.push({ text: rec.value.text, id: rec.uri, url: `https://bsky.app/profile/${did}/post/${rkey}`, inWindow: at(rec.value.createdAt) });
           }
-          const end = !r.cursor || (prev !== undefined && prev < floor); // the whole repository, or past the window by key
-          if (end) {
-            const res = decide(items, true);
-            if (res.status === 'missing') await writeHostIs(ch, pds);
-            return res;
-          }
+          // The whole repository, or past the window by key: no other match can follow.
+          if (!r.cursor || (prev !== undefined && prev < floor)) return decide(items, true);
           cursor = r.cursor;
         }
         return decide(items, false);

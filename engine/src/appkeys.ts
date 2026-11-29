@@ -24,8 +24,8 @@ const scope = new AsyncLocalStorage<Scope>();
 const own = (s: Scope | undefined, k: string | symbol): s is Scope => typeof k === 'string' && !!s && Object.hasOwn(s, k);
 
 let isolated = false;
+const real = process.env;
 try {
-  const real = process.env;
   const view = new Proxy(real, {
     get: (t, k) => {
       const s = scope.getStore();
@@ -44,9 +44,13 @@ try {
 }
 
 // Every message the engine builds during a call (redact) cuts out that call's app secrets first.
+// The engine's own secrets too, whether or not the call passed an app.
+const ENGINE_SECRETS = ['ENGINE_SECRET', 'X_API_SECRET', 'FACEBOOK_APP_SECRET', 'LINKEDIN_CLIENT_SECRET', 'REDDIT_CLIENT_SECRET'];
 useSecrets(() => {
   const s = scope.getStore();
-  return s ? Object.keys(s).filter((k) => k.endsWith('_SECRET')).map((k) => s[k]) : [];
+  const own = s ? Object.keys(s).filter((k) => k.endsWith('_SECRET')).map((k) => s[k]) : [];
+  const engine = ENGINE_SECRETS.map((k) => Reflect.get(real, k)).filter((v): v is string => typeof v === 'string' && v.length >= 8);
+  return [...own, ...engine];
 });
 
 /** Whether per-call app credentials can be isolated in this runtime. */
