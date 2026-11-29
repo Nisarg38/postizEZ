@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
+    "@atproto/api": "^0.15.27",
     "axios": "^1.21.1",
     "class-transformer": "^0.5.1",
     "class-validator": "^0.14.4",
@@ -30,6 +31,8 @@
     "dev": "wrangler dev --test-scheduled",
     "deploy": "wrangler deploy",
     "build": "wrangler deploy --dry-run --outdir dist",
+    "build:engine": "wrangler deploy --dry-run -c engine/wrangler.jsonc --outdir dist",
+    "deploy:engine": "wrangler deploy -c engine/wrangler.jsonc",
     "typecheck": "node upstream/typecheck.mjs",
     "sync": "node upstream/sync.mjs",
     "postizez": "node cli/postizez.mjs",

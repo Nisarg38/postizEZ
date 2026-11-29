@@ -16,10 +16,13 @@
       "@temporalio/activity": ["./upstream/shims/temporal-activity.ts"],
       "sharp": ["./upstream/shims/sharp.ts"],
       "undici": ["./upstream/shims/undici.ts"],
+      "yup": ["./upstream/shims/yup.ts"],
+      "image-to-pdf": ["./upstream/shims/image-to-pdf.ts"],
       "@gitroom/nestjs-libraries/dtos/webhooks/ssrf.safe.dispatcher": ["./upstream/shims/ssrf-safe-dispatcher.ts"],
+      "@gitroom/helpers/auth/auth.service": ["./upstream/shims/auth-service.ts"],
       "@gitroom/nestjs-libraries/*": ["./upstream/vendor/postiz/libraries/nestjs-libraries/src/*"],
       "@gitroom/helpers/*": ["./upstream/vendor/postiz/libraries/helpers/src/*"]
     }
   },
-  "include": ["src", "upstream/shims"]
+  "include": ["src", "engine", "upstream/shims"]
 }

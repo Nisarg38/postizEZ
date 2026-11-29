@@ -130,7 +130,7 @@ export async function issueClient(
     if (outside.length) throw new HttpError(403, `"${by.name}" may not grant accounts it can't use: ${outside.join(', ')}`);
     if (!args.accounts?.length) args = { ...args, accounts: by.accounts };
   }
-  let expiresAt = args.ttl ? new Date(Date.now() + parseTtl(args.ttl)).toISOString() : undefined;
+  let expiresAt: string | undefined = args.ttl ? new Date(Date.now() + parseTtl(args.ttl)).toISOString() : undefined;
   if (by.expiresAt && (!expiresAt || expiresAt > by.expiresAt)) expiresAt = by.expiresAt;
   const existing = await listClients(bucket);
   if (existing.some((c) => c.name === args.name)) throw new HttpError(409, `a client named "${args.name}" exists; revoke it first`);

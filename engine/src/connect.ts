@@ -1,0 +1,193 @@
+// Connecting a channel, one step per call. Postiz's own login code
+// (generateAuthUrl / authenticate / pages / fetchPageInformation, Mastodon's
+// app registration, Bluesky's app-password login); the state between steps is
+// sealed into `context` instead of being stored.
+import { errText } from '../../src/platforms/publish';
+import { EngineError } from './errors';
+import { blueskyService, platformOf, providerFor, publicHost } from './platforms';
+import { expiry } from './publish';
+import { seal, unseal } from './seal';
+import type { ChannelTokens, ConnectedAccount, ConnectResult, ConnectStep, Platform } from './types';
+
+/** A connect has this long between steps. */
+const CONNECT_TTL_MS = 30 * 60_000;
+const MAX_PAGES = 100;
+
+type Client = { client_id: string; client_secret: string; instanceUrl: string };
+type PageOption = { id: string; pageId?: string; label: string; picture?: string };
+type Ctx =
+  | { phase: 'bluesky' }
+  | { phase: 'instance' }
+  | { phase: 'oauth'; state: string; codeVerifier: string; client?: Client }
+  | { phase: 'page'; token: string; pages: PageOption[] };
+
+// Postiz never says which variable X's redirect comes from first; the engine only uses FRONTEND_URL.
+delete process.env.X_URL;
+
+/**
+ * Postiz builds redirect URLs from process.env.FRONTEND_URL, which is global
+ * to the isolate. Each provider reads it synchronously when the call starts
+ * (building the authorize URL, or the token request's body), before its first
+ * await, so setting it in the same synchronous turn hands each call its own
+ * base even when calls for different callers interleave. No lock: a promise
+ * resolved from another request's context hangs in workerd.
+ * test/engine.test.mjs runs interleaved connects with different bases to keep
+ * this true across Postiz updates.
+ */
+function withRedirectBase<T>(base: string, fn: () => Promise<T>): Promise<T> {
+  process.env.FRONTEND_URL = base;
+  return fn();
+}
+
+/** `<base>/integrations/social/<platform>`, https (http only on localhost), no query. Returns <base>. */
+export function redirectBase(platform: Platform, redirectUri: unknown): string {
+  let u: URL;
+  try {
+    u = new URL(String(redirectUri));
+  } catch {
+    throw new EngineError('invalid', 'redirectUri is not a URL');
+  }
+  const local = ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname);
+  const suffix = `/integrations/social/${platform}`;
+  if ((u.protocol !== 'https:' && !(u.protocol === 'http:' && local)) || u.username || u.password || u.search || u.hash || !u.pathname.endsWith(suffix)) {
+    throw new EngineError('invalid', `redirectUri must be https://<your app>${suffix} with no query string`);
+  }
+  return u.origin + u.pathname.slice(0, -suffix.length);
+}
+
+const bind = (platform: string, redirectUri: string) => `${platform}|${redirectUri}`;
+const next = async (env: Env, platform: Platform, redirectUri: string, step: ConnectStep, ctx: Ctx): Promise<ConnectResult> => ({
+  step,
+  context: await seal(env.ENGINE_SECRET, 'connect', bind(platform, redirectUri), ctx, CONNECT_TTL_MS),
+});
+const done = (tokens: ChannelTokens, account: ConnectedAccount): ConnectResult => ({ step: { kind: 'done', tokens, account }, context: '' });
+const clean = <T extends Record<string, unknown>>(o: T) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined && v !== null && v !== '')) as T;
+
+const blueskyForm = (error?: string): ConnectStep => ({
+  kind: 'form',
+  title: 'Connect Bluesky',
+  fields: [
+    { name: 'handle', label: 'Handle', type: 'text', required: true, help: 'e.g. you.bsky.social' },
+    { name: 'appPassword', label: 'App password', type: 'password', required: true, help: 'Bluesky → Settings → Privacy and security → App passwords' },
+    { name: 'service', label: 'Server', type: 'url', help: 'Leave empty for bsky.social' },
+  ],
+  ...(error ? { error } : {}),
+});
+const instanceForm = (error?: string): ConnectStep => ({
+  kind: 'form',
+  title: 'Connect Mastodon',
+  fields: [{ name: 'instance', label: 'Your server', type: 'text', required: true, help: 'e.g. mastodon.social' }],
+  ...(error ? { error } : {}),
+});
+
+export async function connectStart(env: Env, platformIn: unknown, redirectUri: string): Promise<ConnectResult> {
+  const platform = platformOf(platformIn);
+  const base = redirectBase(platform, redirectUri);
+  const p = providerFor(platform, env as any);
+  if (platform === 'bluesky') return next(env, platform, redirectUri, blueskyForm(), { phase: 'bluesky' });
+  if (platform === 'mastodon') return next(env, platform, redirectUri, instanceForm(), { phase: 'instance' });
+  const { url, codeVerifier, state } = await withRedirectBase(base, () => p.generateAuthUrl()).catch((err) => {
+    throw new EngineError('platform', `${platform} did not start the login: ${errText(err)}`);
+  });
+  return next(env, platform, redirectUri, { kind: 'redirect', url }, { phase: 'oauth', state, codeVerifier });
+}
+
+export async function connectStep(env: Env, platformIn: unknown, redirectUri: string, context: string, answerIn: unknown): Promise<ConnectResult> {
+  const platform = platformOf(platformIn);
+  const base = redirectBase(platform, redirectUri);
+  const p = providerFor(platform, env as any);
+  const ctx = await unseal<Ctx>(env.ENGINE_SECRET, 'connect', bind(platform, redirectUri), context);
+  const answer: Record<string, string> = {};
+  for (const [k, v] of Object.entries(answerIn && typeof answerIn === 'object' ? answerIn : {})) if (typeof v === 'string') answer[k] = v.slice(0, 4000);
+
+  switch (ctx.phase) {
+    case 'bluesky': {
+      const handle = (answer.handle || '').trim().replace(/^@/, '');
+      const password = (answer.appPassword || '').trim();
+      const service = blueskyService(answer.service?.trim());
+      if (!handle || !password) return next(env, platform, redirectUri, blueskyForm('Enter your handle and an app password.'), ctx);
+      if (!service) return next(env, platform, redirectUri, blueskyForm('The server must be a public host name, e.g. bsky.social.'), ctx);
+      const code = Buffer.from(JSON.stringify({ service, identifier: handle, password })).toString('base64');
+      const auth = await p.authenticate({ code, codeVerifier: '' }).catch((err) => errText(err));
+      if (typeof auth === 'string') return next(env, platform, redirectUri, blueskyForm(auth.startsWith('Invalid') ? 'Bluesky did not accept that handle and app password.' : auth), ctx);
+      return done(
+        clean({ accessToken: auth.accessToken, refreshToken: auth.refreshToken, extra: { service, identifier: handle, appPassword: password } }),
+        clean({ externalId: String(auth.id), name: auth.name || auth.username, username: auth.username, picture: auth.picture })
+      );
+    }
+
+    case 'instance': {
+      const host = publicHost((answer.instance || '').replace(/^https?:\/\//i, '').split('/')[0]);
+      if (!host) return next(env, platform, redirectUri, instanceForm('Enter your server, e.g. mastodon.social.'), ctx);
+      const instanceUrl = `https://${host}`;
+      const started = await withRedirectBase(base, async () => {
+        const app = await (p as any).externalUrl(instanceUrl);
+        if (!app?.client_id || !app?.client_secret) throw new Error('no client');
+        const client: Client = { client_id: String(app.client_id), client_secret: String(app.client_secret), instanceUrl };
+        process.env.FRONTEND_URL = base; // again: another connect may have set it while this one awaited
+        return { client, auth: await (p as any).generateAuthUrl(undefined, client) };
+      }).catch(() => null);
+      if (!started) return next(env, platform, redirectUri, instanceForm(`Could not register with ${host}. Check the address.`), ctx);
+      return next(env, platform, redirectUri, { kind: 'redirect', url: started.auth.url }, { phase: 'oauth', state: started.auth.state, codeVerifier: started.auth.codeVerifier, client: started.client });
+    }
+
+    case 'oauth': {
+      if (answer.error || answer.denied) throw new EngineError('platform', `${platform} said: ${answer.error_description || answer.error || 'access denied'}`);
+      const state = answer.state || answer.oauth_token || ''; // X (OAuth 1.0a) answers with oauth_token / oauth_verifier
+      const code = answer.code || answer.oauth_verifier || '';
+      if (!code || !state || state !== ctx.state) throw new EngineError('expired', 'This login does not match the one that was started. Start again.');
+      const auth = await withRedirectBase(base, () => p.authenticate({ code, codeVerifier: ctx.codeVerifier }, ctx.client)).catch((err) => {
+        throw new EngineError('platform', `${platform} login failed: ${errText(err)}`);
+      });
+      if (typeof auth === 'string') throw new EngineError('platform', auth);
+      if (p.isBetweenSteps) {
+        // Facebook/Instagram: the login is a person; the channel is a Page or an Instagram account.
+        const pages: any[] = await (p as any).pages(auth.accessToken).catch((err: any) => {
+          throw new EngineError('platform', `${platform} did not list your pages: ${errText(err)}`);
+        });
+        if (!pages.length) throw new EngineError('platform', platform === 'instagram' ? 'No Instagram professional account is linked to a Facebook Page you manage.' : 'No Facebook Page found for this login.');
+        let options: PageOption[] = pages.slice(0, MAX_PAGES).map((pg) =>
+          clean({ id: String(pg.id), pageId: pg.pageId ? String(pg.pageId) : undefined, label: String(pg.name || pg.username || pg.id).slice(0, 100), picture: typeof pg.picture?.data?.url === 'string' && pg.picture.data.url.length <= 1000 ? pg.picture.data.url : undefined })
+        );
+        // Keep the sealed context small: drop pictures, then options, until it fits.
+        const bytes = (o: unknown) => new TextEncoder().encode(JSON.stringify(o)).length;
+        const budget = 36_000 - bytes(auth.accessToken); // the sealed blob is base64 of this plus a little
+        if (bytes(options) > budget) options = options.map(({ picture: _, ...o }) => o);
+        while (options.length && bytes(options) > budget) options = options.slice(0, Math.floor(options.length * 0.8));
+        return next(
+          env, platform, redirectUri,
+          { kind: 'choose', title: platform === 'instagram' ? 'Choose the Instagram account to post as' : 'Choose the Facebook Page to post as', options: options.map(({ pageId: _, ...o }) => o) },
+          { phase: 'page', token: auth.accessToken, pages: options }
+        );
+      }
+      const instance = ctx.client ? new URL(ctx.client.instanceUrl).host : undefined;
+      const tokens: ChannelTokens = clean({
+        accessToken: auth.accessToken,
+        refreshToken: auth.refreshToken && auth.refreshToken !== 'null' ? auth.refreshToken : undefined,
+        expiresAt: expiry(auth.expiresIn),
+        extra: ctx.client ? { instance: ctx.client.instanceUrl } : undefined,
+      });
+      return done(tokens, clean({
+        externalId: instance ? `${auth.id}@${instance}` : String(auth.id),
+        name: auth.name || auth.username,
+        username: auth.username,
+        picture: auth.picture,
+        instance,
+      }));
+    }
+
+    case 'page': {
+      const page = ctx.pages.find((pg) => pg.id === answer.choice);
+      const options = ctx.pages.map(({ pageId: _, ...o }) => o);
+      if (!page) return next(env, platform, redirectUri, { kind: 'choose', title: 'Choose one of these', options, error: 'Pick one of the listed options.' }, ctx);
+      const info = await p.fetchPageInformation!(ctx.token, { ...page, page: page.id } as any).catch((err: any) => {
+        throw new EngineError('platform', `${platform} did not return that page: ${errText(err)}`);
+      });
+      // Instagram's token is Postiz's "<page token>___<user token>"; both parts must be there.
+      if (!info?.access_token || String(info.access_token).split('___').some((t) => !t || t === 'undefined')) throw new EngineError('platform', `${platform} gave no token for that page; you may need a full role on it`);
+      // Page tokens from a long-lived user token don't expire.
+      return done({ accessToken: info.access_token }, clean({ externalId: String(info.id), name: info.name, username: info.username, picture: info.picture }));
+    }
+  }
+  throw new EngineError('expired', 'Unknown connect step. Start again.');
+}

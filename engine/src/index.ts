@@ -1,0 +1,94 @@
+// postizEZ engine: a stateless RPC Worker for embedding postizEZ's publishing
+// in another Worker. Reached only through a service binding (entrypoint
+// "Engine"); it has no storage bindings and no public address. Channel tokens
+// and media URLs arrive with each call and are never kept; the state a
+// multi-step call needs is sealed and handed back to the caller.
+import { WorkerEntrypoint } from 'cloudflare:workers';
+import { log } from './errors';
+import { EngineError } from './errors';
+import { requireSecret } from './seal';
+import { ENGINE_PLATFORMS, accountOf, platformOf, providerFor } from './platforms';
+import { validatePost, withDefaults } from '../../src/platforms';
+import { connectStart, connectStep } from './connect';
+import { checkStatus, fetchMetrics } from './lookup';
+import { continuePublish, postOf, publish, refreshToken } from './publish';
+import type * as T from './types';
+
+export type * from './types';
+
+/** Runs one call with a single log line of method, platform and outcome. */
+async function call<R>(method: string, platform: unknown, fn: () => Promise<R>, outcome: (r: R) => string = () => 'ok'): Promise<R> {
+  const p = typeof platform === 'string' && (ENGINE_PLATFORMS as string[]).includes(platform) ? platform : 'unknown';
+  try {
+    const r = await fn();
+    log(method, p, outcome(r));
+    return r;
+  } catch (err: any) {
+    log(method, p, err instanceof EngineError ? `error:${err.code}` : 'error');
+    if (err instanceof EngineError) throw err;
+    throw new EngineError('platform', err?.message || String(err));
+  }
+}
+
+const req = <R>(r: R): R => {
+  if (!r || typeof r !== 'object') throw new EngineError('invalid', 'expected a request object');
+  return r;
+};
+
+export class Engine extends WorkerEntrypoint<Env> implements T.Engine {
+  validate(r: { platform: T.Platform; post: T.EnginePost }): Promise<T.ValidateResult> {
+    return call('validate', r?.platform, async () => {
+      const platform = platformOf(req(r).platform);
+      const post = postOf(platform, r.post);
+      const errors = await validatePost(platform, { text: post.text, media: post.media, settings: withDefaults(platform, post.settings) });
+      return errors.length ? { ok: false, errors } : { ok: true };
+    }, (v) => (v.ok ? 'ok' : 'invalid'));
+  }
+
+  publish(r: { channel: T.ChannelRef; post: T.EnginePost }): Promise<T.PublishResult> {
+    return call('publish', r?.channel?.platform, async () => {
+      // Bad requests are answers, not exceptions: nothing was sent.
+      try {
+        requireSecret(this.env);
+        accountOf(req(r).channel);
+        postOf(r.channel.platform, r.post);
+        providerFor(r.channel.platform, this.env as any);
+      } catch (err) {
+        if (err instanceof EngineError) return { status: 'failed', error: err.message, code: 'invalid' } as T.PublishResult;
+        throw err;
+      }
+      return publish(this.env, r.channel, r.post);
+    }, (v) => v.status);
+  }
+
+  continuePublish(r: { channel: T.ChannelRef; pending: string }): Promise<T.PublishResult> {
+    return call('continuePublish', r?.channel?.platform, () => continuePublish(this.env, req(r).channel, r.pending), (v) => v.status);
+  }
+
+  checkStatus(r: { channel: T.ChannelRef; externalId?: string; text?: string; since?: number }): Promise<T.StatusResult> {
+    return call('checkStatus', r?.channel?.platform, () => checkStatus(this.env, req(r).channel, r.externalId, r.text, r.since), (v) => v.status);
+  }
+
+  refreshToken(r: { channel: T.ChannelRef }): Promise<T.ChannelTokens> {
+    return call('refreshToken', r?.channel?.platform, () => refreshToken(this.env, req(r).channel));
+  }
+
+  connectStart(r: { platform: T.Platform; redirectUri: string }): Promise<T.ConnectResult> {
+    return call('connectStart', r?.platform, () => connectStart(this.env, req(r).platform, r.redirectUri), (v) => v.step.kind);
+  }
+
+  connectStep(r: { platform: T.Platform; redirectUri: string; context: string; answer: Record<string, string> }): Promise<T.ConnectResult> {
+    return call('connectStep', r?.platform, () => connectStep(this.env, req(r).platform, r.redirectUri, r.context, r.answer), (v) => v.step.kind);
+  }
+
+  fetchMetrics(r: { channel: T.ChannelRef; externalIds: string[] }): Promise<Record<string, T.PostMetrics>> {
+    return call('fetchMetrics', r?.channel?.platform, () => fetchMetrics(this.env, req(r).channel, r.externalIds));
+  }
+}
+
+/** No public surface: every HTTP request gets a 404. Use the Engine entrypoint over a service binding. */
+export default {
+  async fetch(): Promise<Response> {
+    return new Response('not found', { status: 404 });
+  },
+} satisfies ExportedHandler<Env>;

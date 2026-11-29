@@ -6,6 +6,14 @@
     "facebook",
     "instagram",
     "x",
-    "reddit"
+    "reddit",
+    "bluesky",
+    "mastodon.custom",
+    "linkedin"
+  ],
+  "engineOnly": [
+    "bluesky",
+    "mastodon.custom",
+    "linkedin"
   ]
 }

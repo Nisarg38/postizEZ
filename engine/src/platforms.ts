@@ -1,0 +1,259 @@
+// The engine's platforms: the self-host edition's Postiz providers plus
+// Bluesky, Mastodon (any server) and LinkedIn, all vendored unmodified.
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { BlueskyProvider } from '@gitroom/nestjs-libraries/integrations/social/bluesky.provider';
+import { MastodonCustomProvider } from '@gitroom/nestjs-libraries/integrations/social/mastodon.custom.provider';
+import { LinkedinProvider } from '@gitroom/nestjs-libraries/integrations/social/linkedin.provider';
+import { configured, provider, registerAppKeys, registerProviders, type SocialProvider } from '../../src/platforms';
+import type { PublishAccount } from '../../src/platforms/publish';
+import { EngineError } from './errors';
+import type { ChannelRef, Platform } from './types';
+
+registerProviders({
+  bluesky: () => new BlueskyProvider() as unknown as SocialProvider,
+  mastodon: () => new MastodonCustomProvider() as unknown as SocialProvider,
+  linkedin: () => new LinkedinProvider() as unknown as SocialProvider,
+});
+registerAppKeys({ linkedin: ['LINKEDIN_CLIENT_ID', 'LINKEDIN_CLIENT_SECRET'] });
+
+// Workers cannot reach private networks, so Postiz's DNS-pinning SSRF guard
+// (Node-only) is off; the engine checks user-supplied server addresses itself
+// (publicHost below).
+process.env.DISABLE_SSRF_PROTECTION = 'true';
+
+export const ENGINE_PLATFORMS: Platform[] = ['bluesky', 'mastodon', 'x', 'linkedin', 'facebook', 'instagram'];
+
+export function platformOf(value: unknown): Platform {
+  if (typeof value !== 'string' || !(ENGINE_PLATFORMS as string[]).includes(value)) {
+    throw new EngineError('invalid', `unknown platform "${String(value).slice(0, 40)}" (have: ${ENGINE_PLATFORMS.join(', ')})`);
+  }
+  return value as Platform;
+}
+
+/** The provider for a platform, once its app keys are set. */
+export function providerFor(platform: Platform, env: Record<string, unknown>) {
+  if (!configured(platform, env)) throw new EngineError('not_configured', `${platform} has no app keys in this engine`);
+  return provider(platform);
+}
+
+/**
+ * A host name anyone on the internet can reach: no IP literals, ports,
+ * credentials or single-label names. Workers can't reach private networks
+ * anyway; this keeps typos and internal names out early.
+ */
+export function publicHost(input: string): string | null {
+  const raw = String(input || '').trim().toLowerCase().replace(/^https:\/\//, '').replace(/\/+$/, '');
+  if (!raw || raw.length > 253 || /[^a-z0-9.-]/.test(raw)) return null;
+  const labels = raw.split('.');
+  if (labels.length < 2 || labels.some((l) => !l || l.length > 63 || l.startsWith('-') || l.endsWith('-'))) return null;
+  if (/^\d+$/.test(labels[labels.length - 1])) return null; // IPv4 literal
+  if (['localhost', 'local', 'internal', 'lan', 'home', 'corp', 'localdomain', 'test', 'invalid', 'example'].includes(labels[labels.length - 1])) return null;
+  return raw;
+}
+
+/** The provider's view of a channel: Postiz's internal id plus its per-channel extras. */
+export function accountOf(ch: ChannelRef): PublishAccount {
+  if (!ch || typeof ch !== 'object' || !ch.tokens || typeof ch.tokens.accessToken !== 'string' || typeof ch.externalId !== 'string' || !ch.externalId) {
+    throw new EngineError('invalid', 'channel needs platform, externalId and tokens.accessToken');
+  }
+  const platform = platformOf(ch.platform);
+  const extra = ch.tokens.extra || {};
+  let internalId = ch.externalId;
+  let customInstanceDetails: string | undefined;
+  if (platform === 'mastodon') {
+    const host = publicHost(extra.instance || '');
+    if (!host) throw new EngineError('invalid', 'a Mastodon channel needs tokens.extra.instance (its server, e.g. https://mastodon.social)');
+    const at = internalId.lastIndexOf('@');
+    if (at > 0) internalId = internalId.slice(0, at);
+    customInstanceDetails = JSON.stringify({ instanceUrl: `https://${host}` });
+  }
+  if (platform === 'bluesky') {
+    const service = blueskyService(extra.service);
+    if (!service || !extra.identifier || !extra.appPassword) {
+      throw new EngineError('invalid', 'a Bluesky channel needs tokens.extra.service, identifier and appPassword');
+    }
+    // Postiz signs in with these on every post (see upstream/shims/auth-service.ts).
+    customInstanceDetails = JSON.stringify({ service, identifier: extra.identifier, password: extra.appPassword });
+  }
+  return {
+    id: `${platform}:${ch.externalId}`,
+    platform,
+    internalId,
+    name: platform,
+    token: ch.tokens.accessToken,
+    refreshToken: ch.tokens.refreshToken,
+    customInstanceDetails,
+  };
+}
+
+export function blueskyService(value?: string): string | null {
+  if (!value) return 'https://bsky.social';
+  const host = publicHost(value);
+  return host ? `https://${host}` : null;
+}
+
+// ── What a call sent ─────────────────────────────────────────────────────────
+// Each engine call runs inside `tracked`. Every request it makes through fetch
+// is counted, so an error can be told apart: "nothing that could publish was
+// sent" (safe to report failed or retry) from "a publishing write went
+// through, or may have" (unclear).
+//
+// A write is "publishing" unless it is clearly a login, a token exchange or a
+// media upload (invisible until a later create): unknown writes count as
+// publishing, which errs towards `unclear`. Requests through node:https
+// (twitter-api-v2, used by Postiz for X media uploads) are not seen; X's
+// creates go through fetch and are.
+
+/** `limited`: publishing writes refused for rate limiting (seen here even when a client library wraps the error). */
+/** `refusedWrites`: publishing writes the platform answered with another 4xx. */
+export type Sent = { requests: number; publishWrites: number; okPublishWrites: number; doubtfulWrites: number; refusedWrites: number; limited: number; retryAfterMs?: number };
+const sent = new AsyncLocalStorage<Sent>();
+
+export const newSent = (): Sent => ({ requests: 0, publishWrites: 0, okPublishWrites: 0, doubtfulWrites: 0, refusedWrites: 0, limited: 0 });
+export const diffSent = (now: Sent, before: Sent): Sent => ({
+  requests: now.requests - before.requests,
+  publishWrites: now.publishWrites - before.publishWrites,
+  okPublishWrites: now.okPublishWrites - before.okPublishWrites,
+  doubtfulWrites: now.doubtfulWrites - before.doubtfulWrites,
+  refusedWrites: now.refusedWrites - before.refusedWrites,
+  limited: now.limited - before.limited,
+  retryAfterMs: now.retryAfterMs,
+});
+
+export const tracked = <T>(fn: (s: Sent) => Promise<T>) => {
+  const s = newSent();
+  return sent.run(s, () => fn(s));
+};
+
+/**
+ * Writes that cannot make anything visible: logins, token exchanges, media
+ * uploads, unpublished photos and Instagram containers (invisible until
+ * media_publish). Matched on the parsed host and path (and the documented
+ * phase/action parameters), never on free text. Anything else counts as
+ * publishing.
+ */
+export function harmlessWrite(method: string, u: URL, body: string): boolean {
+  const { hostname: host, pathname: path, searchParams: q } = u;
+  // Bluesky (any server): login, image upload; video upload service
+  if (/^\/xrpc\/com\.atproto\.(server\.(createSession|refreshSession|getServiceAuth)|repo\.uploadBlob)$/.test(path)) return true;
+  if (host === 'video.bsky.app' && path === '/xrpc/app.bsky.video.uploadVideo') return true;
+  // Mastodon (any server): token exchange, app registration, media upload
+  if (path === '/oauth/token' || path === '/api/v1/apps' || /^\/api\/v[12]\/media$/.test(path)) return true;
+  // X: OAuth and media upload
+  if (['api.x.com', 'api.twitter.com', 'upload.twitter.com'].includes(host)) {
+    if (/^\/oauth\/(request_token|access_token)$/.test(path) || /^\/2\/media\/upload(\/initialize|\/[\w-]+\/(append|finalize))?$/.test(path) || path === '/1.1/media/upload.json') return true;
+  }
+  // LinkedIn: token exchange, upload registration, and the upload URLs it hands out
+  if (host === 'www.linkedin.com' && path === '/oauth/v2/accessToken') return true;
+  if (host === 'api.linkedin.com' && /^\/rest\/(images|videos|documents)$/.test(path) && ['initializeUpload', 'finalizeUpload'].includes(q.get('action') || '')) return true;
+  if (/(^|\.)linkedin\.com$/.test(host) && method === 'PUT' && /^\/(dms-uploads|mediaUpload)\//.test(path)) return true;
+  // Meta
+  if (host === 'rupload.facebook.com') return true; // video bytes; publishing happens on "finish"
+  if (host === 'graph.facebook.com' || host === 'graph.instagram.com') {
+    const node = /^\/v[\d.]+\/\d+\/(\w+)$/.exec(path)?.[1];
+    if (node === 'media' && !q.get('creation_id')) return true; // Instagram container
+    if (node === 'video_stories' && q.get('upload_phase') === 'start') return true;
+    if (node === 'video_reels' && new URLSearchParams(body).get('upload_phase') === 'start') return true;
+    if (node === 'thumbnails') return true; // a Reel cover
+    if (node === 'photos') {
+      try {
+        if (String(JSON.parse(body).published) === 'false') return true; // an unpublished photo, attached later
+      } catch {}
+    }
+  }
+  return false;
+}
+
+/** Thrown instead of sending a publishing write after one got no clear answer. */
+export class HeldBack extends Error {
+  constructor() {
+    super('a publishing request got no clear answer; the engine does not send another in the same call');
+    this.name = 'HeldBack';
+  }
+}
+/** A publishing write got a 5xx, a 408 or a redirect: it may have landed. Thrown so Postiz's helper cannot resend it. */
+export class Ambiguous extends Error {
+  constructor(status: number) {
+    super(`the platform answered HTTP ${status} to a publishing request; it may have gone through`);
+    this.name = 'Ambiguous';
+  }
+}
+/** A publishing write was refused for rate limiting. Thrown so Postiz's helper does not resend it on its own. */
+export class RateLimited extends Error {
+  constructor(status: number, public readonly retryAfterMs?: number) {
+    super(`the platform refused the request for rate limiting (HTTP ${status})`);
+    this.name = 'RateLimited';
+  }
+}
+
+/** Retry-After as seconds or an HTTP date, capped at a day. */
+export function retryAfter(v: string | null): number | undefined {
+  if (!v) return undefined;
+  const ms = /^\d+$/.test(v.trim()) ? Number(v) * 1000 : Date.parse(v) - Date.now();
+  return Number.isFinite(ms) && ms > 0 ? Math.min(ms, 86400_000) : undefined;
+}
+
+const RATE_LIMIT_TEXT = /rate.?limit|too many requests|request limit reached/i;
+const innerFetch = globalThis.fetch;
+globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+  const req = new Request(input, init);
+  const s = sent.getStore();
+  const method = req.method.toUpperCase();
+  const write = !['GET', 'HEAD', 'OPTIONS'].includes(method);
+  const u = new URL(req.url);
+  const meta = u.hostname === 'graph.facebook.com' || u.hostname === 'graph.instagram.com';
+  const publishing = !!s && write && !harmlessWrite(method, u, meta ? await req.clone().text().catch(() => '') : '');
+  if (s) s.requests++;
+  if (s && publishing) {
+    // After any publishing write that did not go through cleanly, Postiz may retry it (its helper retries
+    // on some 4xx bodies too) or try a fallback create: neither is sent.
+    if (s.doubtfulWrites > 0 || s.refusedWrites > 0 || s.limited > 0) throw new HeldBack();
+    s.publishWrites++;
+  }
+  let res: Response;
+  try {
+    res = await redirectSafely(req, write);
+  } catch (err) {
+    if (s && publishing) s.doubtfulWrites++;
+    throw err;
+  }
+  if (s && publishing) {
+    if (res.status >= 500 || res.status === 408 || (res.status >= 300 && res.status < 400)) {
+      s.doubtfulWrites++;
+      throw new Ambiguous(res.status);
+    }
+    if (res.status === 429 || (res.status >= 400 && RATE_LIMIT_TEXT.test(await res.clone().text().catch(() => '')))) {
+      s.limited++;
+      s.retryAfterMs = retryAfter(res.headers.get('retry-after'));
+      throw new RateLimited(res.status, s.retryAfterMs);
+    }
+    if (res.status < 300) s.okPublishWrites++;
+    else s.refusedWrites++;
+  }
+  return res;
+};
+
+/**
+ * Redirects, for every request the engine makes:
+ *   - writes never follow one (their body and credentials stay where they were sent);
+ *   - reads that carry credentials (Authorization or Cookie header, a token in
+ *     the URL) follow only within the same origin;
+ *   - other reads (media files on a CDN) follow as usual.
+ */
+async function redirectSafely(req: Request, write: boolean): Promise<Response> {
+  if (req.redirect !== 'follow') return innerFetch(req);
+  if (write) return innerFetch(new Request(req, { redirect: 'manual' }));
+  const credentialed = (r: Request) =>
+    r.headers.has('authorization') || r.headers.has('cookie') || /[?&](access_token|oauth_token|oauth_verifier|token|key|code|client_secret|fb_exchange_token|refresh_token|password)=/i.test(r.url);
+  if (!credentialed(req)) return innerFetch(req);
+  let current = req;
+  for (let hop = 0; hop < 5; hop++) {
+    const res = await innerFetch(new Request(current, { redirect: 'manual' }));
+    const location = res.status >= 300 && res.status < 400 ? res.headers.get('location') : null;
+    if (!location) return res;
+    const next = new URL(location, current.url);
+    if (next.origin !== new URL(current.url).origin) return res; // the caller sees the 3xx as an error
+    current = new Request(next, { method: current.method, headers: current.headers, redirect: 'manual' });
+  }
+  throw new TypeError('too many redirects');
+}

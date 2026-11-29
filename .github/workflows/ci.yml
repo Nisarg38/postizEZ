@@ -13,4 +13,5 @@ jobs:
       - run: npm run sync && git diff --exit-code upstream/vendor/   # must match the pinned SHA exactly
       - run: npm run typecheck
       - run: npm run build
+      - run: npm run build:engine   # the engine Worker (engine/)
       - run: npm test

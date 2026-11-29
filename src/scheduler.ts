@@ -1,11 +1,9 @@
 // The cron: stateless. Each run reads R2, publishes what is due, writes the
 // outcome back to R2, and exits. Mirrors Postiz's own post activity:
 // postPending → (pending → checkPostStatus → finalizePost) → done.
-import { stripHtmlValidation } from '@gitroom/helpers/utils/strip.html.validation';
-import type { Integration } from '@prisma/client';
-import { provider, Disconnect, RefreshToken, PublishedWithError, type PendingCheckResponse, type PostDetails, type SocialProvider } from './platforms';
+import { provider, Disconnect, RefreshToken, PublishedWithError, type SocialProvider } from './platforms';
+import { checkPendingOnce, errText, rateLimited, startPublish, transient } from './platforms/publish';
 import { type Account, type Post, getJSON, idFromKey, listKeys, movePost, now, putJSON } from './storage';
-import { BeforePublishing, facebookReelStatus, isFacebookReel, publishFacebookReel, reelUrl, whilePublishing } from './platforms/meta-extras';
 
 /** A claim older than this means a run died mid-publish: we can't know if it went out. */
 const STALE_CLAIM_MS = 15 * 60_000;
@@ -56,39 +54,6 @@ async function claim(bucket: R2Bucket, key: string) {
   return post;
 }
 
-function integrationOf(a: Account): Integration {
-  return {
-    id: a.id,
-    internalId: a.internalId,
-    name: a.name,
-    picture: a.picture || null,
-    providerIdentifier: a.platform,
-    token: a.token,
-    refreshToken: a.refreshToken || null,
-    profile: a.username || null,
-    additionalSettings: '[]',
-    customInstanceDetails: null,
-  };
-}
-
-function detailsOf(post: Post, p: SocialProvider): PostDetails[] {
-  const one = (id: string, text: string, media: Post['media']) => ({
-    id,
-    message: stripHtmlValidation(p.editor, text, true, false, !/<\/?[a-z][\s\S]*>/i.test(text), p.mentionFormat),
-    settings: post.settings || {},
-    media: (media || []).map((m) => ({
-      type: m.type || (/\.(mp4|mov|webm)(\?|$)/i.test(m.url) ? 'video' : 'image'),
-      path: m.url,
-      alt: m.alt,
-      ...(m.thumbnail ? { thumbnail: m.thumbnail } : {}),
-    })) as PostDetails['media'],
-  });
-  return [
-    one(post.id, post.text, post.media),
-    ...(post.thread || []).map((t, i) => one(`${post.id}-${i + 1}`, t.text, t.media)),
-  ];
-}
-
 /** Use the provider's own refreshToken(); persist rotated tokens back to R2. */
 export async function refreshAccount(bucket: R2Bucket, account: Account) {
   if (!account.refreshToken) return null;
@@ -134,46 +99,15 @@ async function markReconnect(bucket: R2Bucket, account: Account, reason: string)
   await putJSON(bucket, `accounts/${account.id}.json`, account);
 }
 
-/**
- * Only rate limits are retried automatically: the platform refused before
- * anything was published. Other errors (timeouts, 5xx) may come after the post
- * went live, so retrying them could post twice; those fail for a human or agent
- * to check and retry_post.
- */
-const rateLimited = (err: any, text: string) =>
-  !(err instanceof RefreshToken) && !(err instanceof Disconnect) &&
-  /\b429\b|rate.?limit|too many requests|request limit reached/i.test(text);
-
-/** Errors from our own fetch (network down, DNS), not answers from the platform. */
-const transient = (err: any) => err?.name !== 'ApplicationFailure' && err instanceof TypeError;
-
-const errText = (err: any) => {
-  let detail = err?.details?.[0]?.json;
-  if (typeof detail === 'string' && /^\s*</.test(detail)) {
-    const title = detail.match(/<title>([^<]*)/i)?.[1]?.trim();
-    detail = `platform returned an HTML page${title ? ` ("${title}")` : ''}; the request was blocked or the endpoint is wrong`;
-  }
-  return [err?.message || String(err), detail && detail !== '{}' ? detail : ''].filter(Boolean).join(' — ').slice(0, 2000);
-};
-
 export async function publishOne(bucket: R2Bucket, key: string): Promise<string> {
   const post = await claim(bucket, key);
   if (!post) return `skip ${idFromKey(key)}`;
   let note: string | undefined; // said on a success: a fallback or a missing cover
   try {
-    const [res] = await withAccount(bucket, post.account, async (a, p) => {
-      if (isFacebookReel(a.platform, post)) {
-        try {
-          const { videoId, notes } = await publishFacebookReel(a.internalId, a.token, post);
-          if (notes.length) note = notes.join('; ');
-          return [{ id: post.id, postId: videoId, releaseURL: reelUrl(videoId), status: 'pending', pendingData: { facebookReel: videoId } }];
-        } catch (err) {
-          if (!(err instanceof BeforePublishing)) throw err;
-          // Meta refused the Reels upload before anything went live: post it the Postiz way instead.
-          note = `posted as a Page video; the Reels API refused it: ${err.message}`.slice(0, 500);
-        }
-      }
-      return whilePublishing(a, post, () => (p.postPending ?? p.post).call(p, a.internalId, a.token, detailsOf(post, p), integrationOf(a)));
+    const res = await withAccount(bucket, post.account, async (a) => {
+      const started = await startPublish(a, post);
+      note = started.note;
+      return started.res;
     });
     delete post.claimedAt;
     delete post.error;
@@ -209,19 +143,7 @@ async function checkPending(bucket: R2Bucket, key: string): Promise<string> {
   const post = await claim(bucket, key);
   if (!post) return `skip ${idFromKey(key)}`;
   try {
-    const result = await withAccount(bucket, post.account, async (a, p) => {
-      const reel = (post.pendingData as any)?.facebookReel;
-      if (reel) {
-        const state = await facebookReelStatus(reel, a.token);
-        const r: PendingCheckResponse = state === 'done'
-          ? { status: 'completed', postId: reel, releaseURL: reelUrl(reel) }
-          : { status: 'pending', pendingData: post.pendingData };
-        return r;
-      }
-      let r = await p.checkPostStatus(a.token, post.pendingData, integrationOf(a));
-      if (r.status === 'ready') r = await p.finalizePost(a.token, r.pendingData, integrationOf(a));
-      return r;
-    });
+    const result = await withAccount(bucket, post.account, (a) => checkPendingOnce(a, post.pendingData));
     delete post.claimedAt;
     delete post.checkErrors;
     if (result.status === 'completed') {

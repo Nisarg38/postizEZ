@@ -1,0 +1,777 @@
+// The engine Worker (engine/): contract tests per method, the connect flows end
+// to end, sealed-state tampering and expiry, error mapping, logging, and its
+// config. Every network call is answered by the test (test/engine/harness.mjs).
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { before, beforeEach, test } from 'node:test';
+import { env, form, loadEngine, requests, reset, route } from './engine/harness.mjs';
+
+const REPO = resolve(import.meta.dirname, '..');
+let mod, engine;
+before(async () => {
+  ({ mod, engine } = await loadEngine());
+});
+beforeEach(() => reset());
+
+const rejects = async (p, code) => {
+  await assert.rejects(p, (err) => {
+    assert.equal(err.name, 'EngineError');
+    assert.equal(err.code, code, err.message);
+    assert.ok(err.message.startsWith(`[${code}]`));
+    return true;
+  });
+};
+const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+const text = (body, status = 200) => new Response(body, { status, headers: { 'content-type': 'text/plain' } });
+const APP = 'https://app.example.com';
+const redirect = (p) => `${APP}/integrations/social/${p}`;
+const query = (url) => Object.fromEntries(new URL(url).searchParams);
+
+// ── Config: stateless and not public ─────────────────────────────────────────
+
+test('engine config: no storage bindings, no public address', () => {
+  const raw = readFileSync(resolve(REPO, 'engine/wrangler.jsonc'), 'utf8');
+  const cfg = JSON.parse(raw.replace(/^\s*\/\/.*$/gm, '').replace(/,(\s*[}\]])/g, '$1'));
+  assert.equal(cfg.workers_dev, false);
+  assert.equal(cfg.preview_urls, false);
+  for (const k of ['route', 'routes', 'triggers', 'r2_buckets', 'kv_namespaces', 'd1_databases', 'durable_objects', 'queues', 'vectorize', 'hyperdrive', 'workflows', 'analytics_engine_datasets', 'services', 'env']) {
+    assert.equal(cfg[k], undefined, `engine/wrangler.jsonc must not set "${k}"`);
+  }
+  assert.equal(cfg.main, 'src/index.ts');
+});
+
+test('fetch answers 404 to everything', async () => {
+  for (const req of [new Request('https://engine/'), new Request('https://engine/publish', { method: 'POST', body: '{}' })]) {
+    const res = await mod.default.fetch(req, env, {});
+    assert.equal(res.status, 404);
+  }
+  assert.equal(requests.length, 0);
+});
+
+test('the self-host edition still lists only its own platforms', async () => {
+  // The engine registers Bluesky, Mastodon and LinkedIn; the self-host PLATFORMS must not grow.
+  const src = readFileSync(resolve(REPO, 'src/platforms/index.ts'), 'utf8');
+  assert.match(src, /facebook:.*\n.*instagram:.*\n.*x:.*\n.*reddit:/);
+  assert.doesNotMatch(src, /bluesky|mastodon|linkedin/i);
+});
+
+// ── validate ─────────────────────────────────────────────────────────────────
+
+test('validate: the platform rules, as Postiz has them', async () => {
+  const e = engine();
+  assert.deepEqual(await e.validate({ platform: 'mastodon', post: { text: 'hello' } }), { ok: true });
+  const long = await e.validate({ platform: 'bluesky', post: { text: 'x'.repeat(301) } });
+  assert.equal(long.ok, false);
+  assert.match(long.errors[0], /300/);
+  const media = await e.validate({ platform: 'bluesky', post: { text: 'hi', media: [1, 2, 3, 4, 5].map((i) => ({ url: `https://cdn.example.com/${i}.png`, type: 'image' })) } });
+  assert.equal(media.ok, false);
+  assert.ok((await e.validate({ platform: 'x', post: { text: 'a https://example.com/' + 'x'.repeat(400) + ' b' } })).ok, 'X counts a link as 23 characters');
+  await rejects(e.validate({ platform: 'myspace', post: { text: 'hi' } }), 'invalid');
+  await rejects(e.validate({ platform: 'x', post: { text: 'hi', media: [{ url: 'http://insecure.example.com/a.png', type: 'image' }] } }), 'invalid');
+  assert.equal(requests.length, 0, 'validate is offline');
+});
+
+// ── Sealed state ─────────────────────────────────────────────────────────────
+
+test('connect context: tampered, foreign, expired or missing-secret blobs are refused', async () => {
+  const e = engine();
+  const start = await e.connectStart({ platform: 'bluesky', redirectUri: redirect('bluesky') });
+  assert.equal(start.step.kind, 'form');
+  assert.match(start.context, /^e1\./);
+  assert.doesNotMatch(Buffer.from(start.context.slice(3), 'base64url').toString('latin1'), /bluesky|phase/, 'the context is encrypted');
+
+  const step = (over) => e.connectStep({ platform: 'bluesky', redirectUri: redirect('bluesky'), context: start.context, answer: {}, ...over });
+  assert.equal((await step({})).step.kind, 'form', 'the real context works');
+
+  const flip = start.context.slice(0, 10) + (start.context[10] === 'A' ? 'B' : 'A') + start.context.slice(11);
+  await rejects(step({ context: flip }), 'expired');
+  await rejects(step({ context: start.context.slice(0, -4) }), 'expired');
+  await rejects(step({ context: 'e1.' + Buffer.from(JSON.stringify({ phase: 'bluesky' })).toString('base64url') }), 'expired');
+  await rejects(step({ context: '' }), 'expired');
+  await rejects(step({ redirectUri: 'https://other.example.com/integrations/social/bluesky' }), 'expired');
+  await rejects(e.connectStep({ platform: 'mastodon', redirectUri: redirect('mastodon'), context: start.context, answer: {} }), 'expired');
+  await rejects(engine({ ...env, ENGINE_SECRET: 'another-secret-0123456789abcdef0123456789' }).connectStep({ platform: 'bluesky', redirectUri: redirect('bluesky'), context: start.context, answer: {} }), 'expired');
+  await rejects(engine({ ...env, ENGINE_SECRET: 'short' }).connectStart({ platform: 'bluesky', redirectUri: redirect('bluesky') }), 'not_configured');
+
+  const realNow = Date.now;
+  try {
+    Date.now = () => realNow() + 31 * 60_000;
+    await rejects(step({}), 'expired');
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('redirectUri must be the platform callback on https', async () => {
+  const e = engine();
+  for (const bad of ['http://app.example.com/integrations/social/x', `${APP}/callback`, `${APP}/integrations/social/linkedin`, `${APP}/integrations/social/x?next=/`, 'not a url']) {
+    await rejects(e.connectStart({ platform: 'x', redirectUri: bad }), 'invalid');
+  }
+  assert.equal(requests.length, 0);
+});
+
+// ── Connect flows ────────────────────────────────────────────────────────────
+
+test('connect X: OAuth redirect, then done (OAuth 1.0a)', async () => {
+  route(/POST https:\/\/api\.(twitter|x)\.com\/oauth\/request_token/, (r) => {
+    assert.equal(form(r.body).oauth_callback, redirect('x'));
+    assert.match(r.headers.authorization, /oauth_consumer_key="test-x-key"/);
+    return text('oauth_token=req-token&oauth_token_secret=req-secret&oauth_callback_confirmed=true');
+  });
+  const e = engine();
+  const start = await e.connectStart({ platform: 'x', redirectUri: redirect('x') });
+  assert.equal(start.step.kind, 'redirect');
+  assert.equal(query(start.step.url).oauth_token, 'req-token');
+  assert.doesNotMatch(start.step.url, /req-secret/);
+
+  await rejects(e.connectStep({ platform: 'x', redirectUri: redirect('x'), context: start.context, answer: { oauth_token: 'other', oauth_verifier: 'v' } }), 'expired');
+
+  route(/POST https:\/\/api\.(twitter|x)\.com\/oauth\/access_token/, () => text('oauth_token=user-token&oauth_token_secret=user-secret&user_id=42&screen_name=tester'));
+  route(/GET https:\/\/api\.(twitter|x)\.com\/2\/users\/me/, () => json({ data: { id: '42', name: 'Tester', username: 'tester', profile_image_url: 'https://pbs.example.com/a.jpg', verified: false } }));
+  const done = await e.connectStep({ platform: 'x', redirectUri: redirect('x'), context: start.context, answer: { oauth_token: 'req-token', oauth_verifier: 'verifier' } });
+  assert.equal(done.step.kind, 'done');
+  assert.equal(done.context, '');
+  assert.deepEqual(done.step.tokens, { accessToken: 'user-token:user-secret' });
+  assert.deepEqual(done.step.account, { externalId: '42', name: 'Tester', username: 'tester', picture: 'https://pbs.example.com/a.jpg' });
+});
+
+test('connect LinkedIn: OAuth redirect, then done with a refresh token', async () => {
+  const e = engine();
+  const start = await e.connectStart({ platform: 'linkedin', redirectUri: redirect('linkedin') });
+  assert.equal(start.step.kind, 'redirect');
+  const q = query(start.step.url);
+  assert.equal(q.redirect_uri, redirect('linkedin'));
+  assert.equal(q.client_id, 'test-li-id');
+  route(/POST https:\/\/www\.linkedin\.com\/oauth\/v2\/accessToken/, (r) => {
+    const f = form(r.body);
+    assert.equal(f.code, 'li-code');
+    assert.equal(f.redirect_uri, redirect('linkedin'));
+    return json({ access_token: 'li-access', refresh_token: 'li-refresh', expires_in: 5184000, scope: q.scope });
+  });
+  route(/GET https:\/\/api\.linkedin\.com\/v2\/userinfo/, () => json({ sub: 'abc123', name: 'Li Tester', picture: 'https://media.example.com/li.jpg' }));
+  route(/GET https:\/\/api\.linkedin\.com\/v2\/me/, () => json({ vanityName: 'litester' }));
+  const done = await e.connectStep({ platform: 'linkedin', redirectUri: redirect('linkedin'), context: start.context, answer: { code: 'li-code', state: q.state } });
+  assert.equal(done.step.kind, 'done');
+  assert.equal(done.step.tokens.accessToken, 'li-access');
+  assert.equal(done.step.tokens.refreshToken, 'li-refresh');
+  assert.ok(done.step.tokens.expiresAt > Date.now() + 59 * 86400_000);
+  assert.equal(done.step.account.externalId, 'abc123');
+
+  // A refused login is reported, not swallowed.
+  await rejects(e.connectStep({ platform: 'linkedin', redirectUri: redirect('linkedin'), context: start.context, answer: { error: 'user_cancelled_login', state: q.state } }), 'platform');
+});
+
+test('connect Bluesky: app-password form, re-asked on a bad answer, then done', async () => {
+  const e = engine();
+  const start = await e.connectStart({ platform: 'bluesky', redirectUri: redirect('bluesky') });
+  assert.deepEqual(start.step.fields.map((f) => f.name), ['handle', 'appPassword', 'service']);
+  assert.equal(requests.length, 0);
+
+  const empty = await e.connectStep({ platform: 'bluesky', redirectUri: redirect('bluesky'), context: start.context, answer: { handle: 'me.bsky.social' } });
+  assert.equal(empty.step.kind, 'form');
+  assert.match(empty.step.error, /app password/);
+  const internal = await e.connectStep({ platform: 'bluesky', redirectUri: redirect('bluesky'), context: start.context, answer: { handle: 'me', appPassword: 'p', service: 'http://10.0.0.1' } });
+  assert.match(internal.step.error, /public host/);
+
+  route(/POST https:\/\/bsky\.social\/xrpc\/com\.atproto\.server\.createSession/, (r) => {
+    const b = JSON.parse(r.body);
+    if (b.password !== 'good-app-password') return json({ error: 'AuthenticationRequired', message: 'Invalid identifier or password' }, 401);
+    assert.equal(b.identifier, 'me.bsky.social', 'a leading @ is stripped');
+    return json({ accessJwt: 'bsky-access', refreshJwt: 'bsky-refresh', handle: 'me.bsky.social', did: 'did:plc:me', active: true });
+  });
+  route(/GET https:\/\/bsky\.social\/xrpc\/app\.bsky\.actor\.getProfile/, () => json({ did: 'did:plc:me', handle: 'me.bsky.social', displayName: 'Me', avatar: 'https://cdn.bsky.app/me.jpg' }));
+
+  const wrong = await e.connectStep({ platform: 'bluesky', redirectUri: redirect('bluesky'), context: empty.context, answer: { handle: '@me.bsky.social', appPassword: 'wrong' } });
+  assert.equal(wrong.step.kind, 'form');
+  assert.match(wrong.step.error, /did not accept/);
+
+  const done = await e.connectStep({ platform: 'bluesky', redirectUri: redirect('bluesky'), context: wrong.context, answer: { handle: '@me.bsky.social', appPassword: 'good-app-password' } });
+  assert.equal(done.step.kind, 'done');
+  assert.deepEqual(done.step.account, { externalId: 'did:plc:me', name: 'Me', username: 'me.bsky.social', picture: 'https://cdn.bsky.app/me.jpg' });
+  assert.deepEqual(done.step.tokens, {
+    accessToken: 'bsky-access', refreshToken: 'bsky-refresh',
+    extra: { service: 'https://bsky.social', identifier: 'me.bsky.social', appPassword: 'good-app-password' },
+  });
+});
+
+test('connect Mastodon: server form, app registration, redirect, then done', async () => {
+  const e = engine();
+  const start = await e.connectStart({ platform: 'mastodon', redirectUri: redirect('mastodon') });
+  assert.equal(start.step.kind, 'form');
+  for (const bad of ['localhost', '127.0.0.1', 'mastodon', 'a b.social', 'intranet.local']) {
+    const r = await e.connectStep({ platform: 'mastodon', redirectUri: redirect('mastodon'), context: start.context, answer: { instance: bad } });
+    assert.equal(r.step.kind, 'form', bad);
+    assert.ok(r.step.error);
+  }
+  assert.equal(requests.length, 0, 'bad servers are never contacted');
+
+  route(/POST https:\/\/social\.example\.org\/api\/v1\/apps/, (r) => {
+    assert.equal(form(r.body).redirect_uris, redirect('mastodon'));
+    return json({ client_id: 'masto-client', client_secret: 'masto-secret' });
+  });
+  const redir = await e.connectStep({ platform: 'mastodon', redirectUri: redirect('mastodon'), context: start.context, answer: { instance: 'https://Social.Example.org/' } });
+  assert.equal(redir.step.kind, 'redirect');
+  const q = query(redir.step.url);
+  assert.equal(new URL(redir.step.url).host, 'social.example.org');
+  assert.equal(q.client_id, 'masto-client');
+  assert.equal(q.redirect_uri, redirect('mastodon'));
+  assert.doesNotMatch(redir.context + redir.step.url, /masto-secret/);
+
+  route(/POST https:\/\/social\.example\.org\/oauth\/token/, (r) => {
+    const f = form(r.body);
+    assert.equal(f.client_secret, 'masto-secret');
+    assert.equal(f.code, 'masto-code');
+    return json({ access_token: 'masto-access' });
+  });
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/verify_credentials/, () => json({ id: '1099', username: 'tester', display_name: 'Tester', avatar: 'https://social.example.org/a.png' }));
+  const done = await e.connectStep({ platform: 'mastodon', redirectUri: redirect('mastodon'), context: redir.context, answer: { code: 'masto-code', state: q.state } });
+  assert.equal(done.step.kind, 'done');
+  assert.deepEqual(done.step.tokens, { accessToken: 'masto-access', extra: { instance: 'https://social.example.org' } });
+  assert.deepEqual(done.step.account, { externalId: '1099@social.example.org', name: 'Tester', username: 'tester', picture: 'https://social.example.org/a.png', instance: 'social.example.org' });
+});
+
+const metaLogin = (scope) => {
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/oauth\/access_token\?client_id/, (r) => {
+    assert.equal(query(r.url).redirect_uri, redirect('facebook'));
+    return json({ access_token: 'short-user' });
+  });
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/oauth\/access_token\?grant_type=fb_exchange_token/, () => json({ access_token: 'long-user' }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/me\/permissions/, () => json({ data: scope.split(',').map((permission) => ({ permission, status: 'granted' })) }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/me\?fields=id,name,picture/, () => json({ id: 'u1', name: 'Person' }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/me\/businesses/, () => json({ data: [] }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/me\/accounts/, () => json({
+    data: [
+      { id: 'p1', name: 'Page One', access_token: 'page-one-token', picture: { data: { url: 'https://fb.example.com/p1.jpg' } } },
+      { id: 'p2', name: 'Page Two', access_token: 'page-two-token' },
+    ],
+  }));
+};
+
+test('connect Facebook: sign-in, then pick a page, then done with the page token', async () => {
+  const e = engine();
+  const start = await e.connectStart({ platform: 'facebook', redirectUri: redirect('facebook') });
+  const q = query(start.step.url);
+  metaLogin(q.scope);
+  const choose = await e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: start.context, answer: { code: 'fb-code', state: q.state } });
+  assert.equal(choose.step.kind, 'choose');
+  assert.deepEqual(choose.step.options, [
+    { id: 'p1', label: 'Page One', picture: 'https://fb.example.com/p1.jpg' },
+    { id: 'p2', label: 'Page Two' },
+  ]);
+  assert.doesNotMatch(JSON.stringify(choose), /page-one-token|long-user/, 'no token leaves the engine before done');
+
+  const again = await e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: choose.context, answer: { choice: 'p9' } });
+  assert.equal(again.step.kind, 'choose');
+  assert.ok(again.step.error);
+
+  const done = await e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: choose.context, answer: { choice: 'p2' } });
+  assert.equal(done.step.kind, 'done');
+  assert.deepEqual(done.step.tokens, { accessToken: 'page-two-token' });
+  assert.equal(done.step.account.externalId, 'p2');
+  assert.equal(done.step.account.name, 'Page Two');
+});
+
+test('connect Instagram: sign-in, then pick the linked account', async () => {
+  const e = engine();
+  const start = await e.connectStart({ platform: 'instagram', redirectUri: redirect('instagram') });
+  const q = query(start.step.url);
+  metaLogin(q.scope);
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/oauth\/access_token\?client_id/, () => json({ access_token: 'short-user' }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/me\/accounts/, () => json({ data: [{ id: 'p1', name: 'Page One', instagram_business_account: { id: 'ig1' } }, { id: 'p2', name: 'No IG' }] }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/ig1\?fields=name,profile_picture_url/, () => json({ name: 'IG One', profile_picture_url: 'https://ig.example.com/1.jpg' }));
+  const choose = await e.connectStep({ platform: 'instagram', redirectUri: redirect('instagram'), context: start.context, answer: { code: 'ig-code', state: q.state } });
+  assert.equal(choose.step.kind, 'choose');
+  assert.deepEqual(choose.step.options.map((o) => o.id), ['ig1']);
+
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1\?fields=access_token/, () => json({ access_token: 'ig-page-token', name: 'Page One' }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/ig1\?fields=username/, () => json({ id: 'ig1', name: 'IG One', username: 'igone', profile_picture_url: 'https://ig.example.com/1.jpg' }));
+  const done = await e.connectStep({ platform: 'instagram', redirectUri: redirect('instagram'), context: choose.context, answer: { choice: 'ig1' } });
+  assert.equal(done.step.kind, 'done');
+  assert.match(done.step.tokens.accessToken, /^ig-page-token/); // Postiz keeps the user token alongside
+  assert.equal(done.step.account.externalId, 'ig1');
+  assert.equal(done.step.account.username, 'igone');
+});
+
+// ── publish / continuePublish ────────────────────────────────────────────────
+
+const masto = { platform: 'mastodon', externalId: '1099@social.example.org', tokens: { accessToken: 'masto-access', extra: { instance: 'https://social.example.org' } } };
+const bsky = { platform: 'bluesky', externalId: 'did:plc:me', tokens: { accessToken: 'bsky-access', extra: { service: 'https://bsky.social', identifier: 'me.bsky.social', appPassword: 'app-pw' } } };
+const CID = 'bafyreie5737gdxlw5i64vzichcalba3z2v5n6icifvx5xytvske7mr3hpm';
+const bskyLogin = () => {
+  route(/POST https:\/\/bsky\.social\/xrpc\/com\.atproto\.server\.createSession/, () => json({ accessJwt: 'a', refreshJwt: 'r', handle: 'me.bsky.social', did: 'did:plc:me', active: true }));
+};
+
+test('publish Mastodon: one status, with Postiz\'s idempotency key', async () => {
+  route(/POST https:\/\/social\.example\.org\/api\/v1\/statuses/, (r) => {
+    assert.equal(r.headers.authorization, 'Bearer masto-access');
+    assert.ok(r.headers['idempotency-key']);
+    assert.equal(form(r.body).status, 'Hello fediverse');
+    return json({ id: '555' });
+  });
+  const res = await engine().publish({ channel: masto, post: { text: 'Hello fediverse' } });
+  assert.deepEqual(res, { status: 'published', externalId: '555', url: 'https://social.example.org/statuses/555' });
+  assert.equal(requests.filter((r) => r.method === 'POST').length, 1);
+});
+
+test('publish Bluesky: text post goes out in one call (arm, confirm, create)', async () => {
+  bskyLogin();
+  route(/POST https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.createRecord/, (r) => {
+    const b = JSON.parse(r.body);
+    assert.equal(b.record.text, 'Hello sky');
+    return json({ uri: 'at://did:plc:me/app.bsky.feed.post/3kabc', cid: CID });
+  });
+  const res = await engine().publish({ channel: bsky, post: { text: 'Hello sky' } });
+  assert.deepEqual(res, { status: 'published', externalId: 'at://did:plc:me/app.bsky.feed.post/3kabc', url: 'https://bsky.app/profile/did:plc:me/post/3kabc' });
+  assert.equal(requests.filter((r) => /createRecord/.test(r.url)).length, 1);
+});
+
+test('publish Mastodon with media still processing: pending, then continuePublish finishes it', async () => {
+  route(/GET https:\/\/cdn\.example\.com\/v\.mp4/, () => new Response(new Uint8Array(16), { headers: { 'content-type': 'video/mp4', 'content-length': '16' } }));
+  route(/POST https:\/\/social\.example\.org\/api\/v1\/media/, () => json({ id: 'm1' }, 202));
+  let ready = false;
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/media\/m1/, () => (ready ? json({ id: 'm1' }) : json({ id: 'm1' }, 206)));
+  route(/POST https:\/\/social\.example\.org\/api\/v1\/statuses/, (r) => {
+    assert.deepEqual(form(r.body)['media_ids[]'], 'm1');
+    return json({ id: '777' });
+  });
+  const e = engine();
+  const first = await e.publish({ channel: masto, post: { text: 'video', media: [{ url: 'https://cdn.example.com/v.mp4', type: 'video' }] } });
+  assert.equal(first.status, 'pending');
+  assert.ok(first.retryAfterMs > 0);
+  assert.equal(requests.filter((r) => /statuses/.test(r.url)).length, 0);
+
+  const still = await e.continuePublish({ channel: masto, pending: first.pending });
+  assert.equal(still.status, 'pending');
+
+  // The pending blob is sealed to this channel.
+  await rejects(e.continuePublish({ channel: { ...masto, externalId: '1@social.example.org' }, pending: first.pending }), 'expired');
+  await rejects(e.continuePublish({ channel: masto, pending: first.pending.slice(0, -3) + 'AAA' }), 'expired');
+  const connectCtx = (await e.connectStart({ platform: 'mastodon', redirectUri: redirect('mastodon') })).context;
+  await rejects(e.continuePublish({ channel: masto, pending: connectCtx }), 'expired'); // another purpose's blob
+
+  ready = true;
+  const done = await e.continuePublish({ channel: masto, pending: still.pending });
+  assert.deepEqual(done, { status: 'published', externalId: '777', url: 'https://social.example.org/statuses/777' });
+});
+
+test('error mapping: refresh, rate limit, bad body, unclear, network', async () => {
+  const e = engine();
+  const post = { text: 'hi' };
+
+  route(/POST https:\/\/social\.example\.org\/api\/v1\/statuses/, () => json({ error: 'The access token is invalid' }, 401));
+  assert.deepEqual((await e.publish({ channel: masto, post })).code, 'refresh_token');
+
+  reset();
+  route(/POST https:\/\/social\.example\.org\/api\/v1\/statuses/, () => json({ error: 'Validation failed: Text too long' }, 422));
+  const bad = await e.publish({ channel: masto, post });
+  assert.equal(bad.status, 'failed');
+  assert.equal(bad.code, 'bad_body');
+
+  reset();
+  route(/POST https:\/\/social\.example\.org\/api\/v1\/statuses/, () => { throw new TypeError('fetch failed'); });
+  assert.equal((await e.publish({ channel: masto, post })).status, 'unclear', 'a write with no answer may have landed');
+
+  reset();
+  route(/POST https:\/\/social\.example\.org\/api\/v1\/statuses/, () => json({ error: 'oops' }, 502));
+  assert.equal((await e.publish({ channel: masto, post })).status, 'unclear', 'a 5xx on a write may have landed');
+
+  reset();
+  route(/GET https:\/\/cdn\.example\.com\/a\.png/, () => { throw new TypeError('fetch failed'); });
+  const net = await e.publish({ channel: masto, post: { text: 'img', media: [{ url: 'https://cdn.example.com/a.png', type: 'image' }] } });
+  assert.deepEqual(net, { status: 'retry', reason: 'network' }, 'nothing was written yet');
+
+  reset();
+  bskyLogin();
+  route(/POST https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.createRecord/, () => json({ error: 'RateLimitExceeded', message: 'Rate Limit Exceeded' }, 429));
+  const rl = await e.publish({ channel: bsky, post });
+  assert.equal(rl.status, 'retry');
+  assert.equal(rl.reason, 'rate_limit');
+
+  reset();
+  route(/POST https:\/\/bsky\.social\/xrpc\/com\.atproto\.server\.createSession/, () => json({ error: 'AuthenticationRequired', message: 'Invalid identifier or password' }, 401));
+  assert.equal((await e.publish({ channel: bsky, post })).code, 'refresh_token', 'a revoked app password needs the channel refreshed or reconnected');
+
+  reset();
+  bskyLogin();
+  route(/POST https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.createRecord/, () => json({ error: 'InvalidRequest', message: 'Record/text must not be longer than 300 graphemes' }, 400));
+  const bb = await e.publish({ channel: bsky, post });
+  assert.equal(bb.status, 'failed');
+  assert.equal(bb.code, 'bad_body');
+
+  reset();
+  assert.deepEqual(await e.publish({ channel: { ...masto, tokens: { accessToken: 'x' } }, post }), { status: 'failed', error: '[invalid] a Mastodon channel needs tokens.extra.instance (its server, e.g. https://mastodon.social)', code: 'invalid' });
+  assert.equal((await engine({ ...env, ENGINE_SECRET: undefined }).publish({ channel: masto, post })).code, 'invalid', 'no secret: refused before anything is sent');
+  const noKeys = await engine({ ENGINE_SECRET: env.ENGINE_SECRET }).publish({ channel: { platform: 'linkedin', externalId: 'a', tokens: { accessToken: 't' } }, post });
+  assert.equal(noKeys.code, 'invalid');
+  assert.equal(requests.length, 0);
+});
+
+test('error mapping: X answers are judged by their status code', async () => {
+  const x = { platform: 'x', externalId: '42', tokens: { accessToken: 'user-token:user-secret' } };
+  route(/POST https:\/\/api\.(twitter|x)\.com\/2\/tweets/, () => json({ title: 'Forbidden', detail: 'You are not allowed to create a Tweet with duplicate content.', status: 403 }, 403));
+  const dup = await engine().publish({ channel: x, post: { text: 'same again' } });
+  assert.equal(dup.status, 'failed', JSON.stringify(dup));
+
+  reset();
+  route(/POST https:\/\/api\.(twitter|x)\.com\/2\/tweets/, () => json({ title: 'Service Unavailable' }, 503));
+  assert.equal((await engine().publish({ channel: x, post: { text: 'hi' } })).status, 'unclear');
+
+  reset();
+  route(/POST https:\/\/api\.(twitter|x)\.com\/2\/tweets/, () => json({ data: { id: '1900', text: 'hi' } }));
+  const ok = await engine().publish({ channel: x, post: { text: 'hi' } });
+  assert.equal(ok.status, 'published');
+  assert.equal(ok.externalId, '1900');
+});
+
+// ── checkStatus ──────────────────────────────────────────────────────────────
+
+test('checkStatus: by id, by text, and unknown', async () => {
+  const e = engine();
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/555/, () => json({ id: '555', url: 'https://social.example.org/@tester/555' }));
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/556/, () => json({ error: 'Record not found' }, 404));
+  assert.deepEqual(await e.checkStatus({ channel: masto, externalId: '555' }), { status: 'live', url: 'https://social.example.org/@tester/555' });
+  assert.deepEqual(await e.checkStatus({ channel: masto, externalId: '556' }), { status: 'missing' });
+
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses/, () => json([
+    { id: '900', content: '<p>Something else</p>', created_at: new Date().toISOString(), url: 'u900' },
+    { id: '901', content: '<p>Hello &amp; welcome <a href="https://x.example">https://x.example</a></p>', created_at: new Date().toISOString(), url: 'u901' },
+  ]));
+  assert.deepEqual(await e.checkStatus({ channel: masto, text: 'Hello & welcome https://x.example', since: Date.now() - 60_000 }), { status: 'live', externalId: '901', url: 'u901' });
+  assert.deepEqual(await e.checkStatus({ channel: masto, text: 'Never posted', since: Date.now() - 60_000 }), { status: 'missing' });
+
+  // Bluesky asks the account's own server (no AppView lag).
+  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.getRecord\?.*rkey=3kzz/, () => json({ error: 'RecordNotFound', message: 'Could not locate record' }, 400));
+  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.getRecord\?.*rkey=3kok/, () => json({ uri: 'at://did:plc:me/app.bsky.feed.post/3kok', value: { text: 'hi' } }));
+  assert.deepEqual(await e.checkStatus({ channel: bsky, externalId: 'at://did:plc:me/app.bsky.feed.post/3kzz' }), { status: 'missing' });
+  assert.deepEqual(await e.checkStatus({ channel: bsky, externalId: 'at://did:plc:me/app.bsky.feed.post/3kok' }), { status: 'live', url: 'https://bsky.app/profile/did:plc:me/post/3kok' });
+  assert.equal((await e.checkStatus({ channel: bsky, externalId: 'at://did:plc:other/app.bsky.feed.post/3kok' })).status, 'unknown');
+
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1_9/, () => json({ error: { message: 'Unsupported get request', code: 100 } }, 400));
+  assert.deepEqual(await e.checkStatus({ channel: { platform: 'facebook', externalId: 'p1', tokens: { accessToken: 'page' } }, externalId: 'p1_9' }), { status: 'missing' });
+
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1_8/, () => json({ error: { message: 'Please try again later' } }, 500));
+  const unk = await e.checkStatus({ channel: { platform: 'facebook', externalId: 'p1', tokens: { accessToken: 'page' } }, externalId: 'p1_8' });
+  assert.equal(unk.status, 'unknown');
+
+  const li = await e.checkStatus({ channel: { platform: 'linkedin', externalId: 'abc', tokens: { accessToken: 't' } }, text: 'hello' });
+  assert.equal(li.status, 'unknown');
+  assert.equal(requests.filter((r) => r.method !== 'GET').length, 0, 'checkStatus never writes');
+});
+
+// ── refreshToken ─────────────────────────────────────────────────────────────
+
+test('refreshToken: the provider refresh, or a clear reconnect', async () => {
+  route(/POST https:\/\/www\.linkedin\.com\/oauth\/v2\/accessToken/, (r) => {
+    assert.equal(form(r.body).refresh_token, 'li-refresh');
+    return json({ access_token: 'li-access-2', refresh_token: 'li-refresh-2', expires_in: 3600 });
+  });
+  route(/GET https:\/\/api\.linkedin\.com\/v2\/me/, () => json({ vanityName: 'v' }));
+  route(/GET https:\/\/api\.linkedin\.com\/v2\/userinfo/, () => json({ sub: 'abc', name: 'n' }));
+  const t = await engine().refreshToken({ channel: { platform: 'linkedin', externalId: 'abc', tokens: { accessToken: 'old', refreshToken: 'li-refresh' } } });
+  assert.equal(t.accessToken, 'li-access-2');
+  assert.equal(t.refreshToken, 'li-refresh-2');
+  assert.ok(t.expiresAt > Date.now() && t.expiresAt <= Date.now() + 3600_000);
+
+  await rejects(engine().refreshToken({ channel: { platform: 'x', externalId: '42', tokens: { accessToken: 'a:b' } } }), 'reconnect');
+  await rejects(engine().refreshToken({ channel: masto }), 'reconnect');
+});
+
+// ── fetchMetrics ─────────────────────────────────────────────────────────────
+
+test('fetchMetrics: likes and comments where supported', async () => {
+  route(/GET https:\/\/public\.api\.bsky\.app\/xrpc\/app\.bsky\.feed\.getPosts/, () => json({ posts: [{ uri: 'at://did:plc:me/app.bsky.feed.post/1', likeCount: 5, replyCount: 2 }] }));
+  assert.deepEqual(await engine().fetchMetrics({ channel: bsky, externalIds: ['at://did:plc:me/app.bsky.feed.post/1', 'at://did:plc:me/app.bsky.feed.post/gone'] }), {
+    'at://did:plc:me/app.bsky.feed.post/1': { likes: 5, comments: 2 },
+  });
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/555/, () => json({ id: '555', favourites_count: 7, replies_count: 1 }));
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/404/, () => json({}, 404));
+  assert.deepEqual(await engine().fetchMetrics({ channel: masto, externalIds: ['555', '404'] }), { 555: { likes: 7, comments: 1 } });
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/ig-media-1\?fields=like_count/, () => json({ like_count: 9, comments_count: 3 }));
+  assert.deepEqual(await engine().fetchMetrics({ channel: { platform: 'instagram', externalId: 'ig1', tokens: { accessToken: 't' } }, externalIds: ['ig-media-1'] }), { 'ig-media-1': { likes: 9, comments: 3 } });
+  await rejects(engine().fetchMetrics({ channel: { platform: 'linkedin', externalId: 'abc', tokens: { accessToken: 't' } }, externalIds: ['urn:li:share:1'] }), 'not_supported');
+});
+
+// ── Logs ─────────────────────────────────────────────────────────────────────
+
+test('logs carry the method, platform and outcome only', async () => {
+  const lines = [];
+  const write = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (chunk, ...rest) => {
+    if (String(chunk).startsWith('engine ')) {
+      lines.push(String(chunk));
+      return true;
+    }
+    return write(chunk, ...rest);
+  };
+  try {
+    bskyLogin();
+    route(/POST https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.createRecord/, () => json({ error: 'InternalServerError', message: 'secret did:plc:me app-pw' }, 500));
+    await engine().publish({ channel: bsky, post: { text: 'Very private text' } });
+    await engine().connectStart({ platform: 'bluesky', redirectUri: redirect('bluesky') });
+  } finally {
+    process.stdout.write = write;
+  }
+  assert.deepEqual(lines.map((l) => l.trim()), ['engine publish bluesky unclear', 'engine connectStart bluesky form']);
+});
+
+// ── Regressions from review ──────────────────────────────────────────────────
+
+test('a create that got a 5xx is never sent again in the same call (Postiz would retry it)', async () => {
+  let creates = 0;
+  route(/POST https:\/\/social\.example\.org\/api\/v1\/statuses/, () => (++creates === 1 ? json({ error: 'upstream' }, 500) : json({ error: 'The access token is invalid' }, 401)));
+  const r = await engine().publish({ channel: masto, post: { text: 'once' } });
+  assert.equal(creates, 1);
+  assert.equal(r.status, 'unclear', 'not failed/refresh_token: the first create may have landed');
+});
+
+test('a Facebook story that fails after its first item went out is unclear, never "post again"', async () => {
+  const fb = { platform: 'facebook', externalId: 'p1', tokens: { accessToken: 'page' } };
+  let photo = 0;
+  route(/POST https:\/\/graph\.facebook\.com\/v[\d.]+\/p1\/photos/, () => json({ id: `ph${++photo}` }));
+  let stories = 0;
+  route(/POST https:\/\/graph\.facebook\.com\/v[\d.]+\/p1\/photo_stories/, () => (++stories === 1 ? json({ post_id: 'story1', success: true }) : json({ error: { message: 'Invalid parameter', code: 100 } }, 400)));
+  const r = await engine().publish({ channel: fb, post: { text: '', media: [{ url: 'https://cdn.example.com/1.jpg', type: 'image' }, { url: 'https://cdn.example.com/2.jpg', type: 'image' }], settings: { post_type: 'story' } } });
+  assert.equal(stories, 2);
+  assert.equal(r.status, 'unclear', JSON.stringify(r));
+  assert.match(r.error, /already live/);
+});
+
+test('connects for different callers interleave without mixing up their redirects', async () => {
+  const e = engine();
+  const bases = ['https://one.example.com', 'https://two.example.com/app'];
+  const starts = await Promise.all(bases.map((b) => e.connectStart({ platform: 'linkedin', redirectUri: `${b}/integrations/social/linkedin` })));
+  starts.forEach((s, i) => assert.equal(query(s.step.url).redirect_uri, `${bases[i]}/integrations/social/linkedin`));
+
+  route(/POST https:\/\/www\.linkedin\.com\/oauth\/v2\/accessToken/, async (r) => {
+    await new Promise((ok) => setTimeout(ok, form(r.body).code === 'c0' ? 30 : 0));
+    return json({ access_token: `tok-${form(r.body).code}`, scope: query(starts[0].step.url).scope });
+  });
+  route(/GET https:\/\/api\.linkedin\.com\/v2\/userinfo/, () => json({ sub: 's', name: 'n' }));
+  route(/GET https:\/\/api\.linkedin\.com\/v2\/me/, () => json({ vanityName: 'v' }));
+  const done = await Promise.all(starts.map((s, i) =>
+    e.connectStep({ platform: 'linkedin', redirectUri: `${bases[i]}/integrations/social/linkedin`, context: s.context, answer: { code: `c${i}`, state: query(s.step.url).state } })));
+  done.forEach((d, i) => assert.equal(d.step.tokens.accessToken, `tok-c${i}`));
+  const sentRedirects = requests.filter((r) => /accessToken$/.test(r.url)).map((r) => [form(r.body).code, form(r.body).redirect_uri]).sort();
+  assert.deepEqual(sentRedirects, [['c0', `${bases[0]}/integrations/social/linkedin`], ['c1', `${bases[1]}/integrations/social/linkedin`]]);
+});
+
+test('Instagram lookups use the page part of the token connect returned', async () => {
+  const ig = { platform: 'instagram', externalId: 'ig1', tokens: { accessToken: 'ig-page-token___long-user' } };
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/m1\?fields=permalink/, (r) => {
+    assert.equal(query(r.url).access_token, 'ig-page-token');
+    return json({ permalink: 'https://instagram.com/p/m1' });
+  });
+  assert.deepEqual(await engine().checkStatus({ channel: ig, externalId: 'm1' }), { status: 'live', url: 'https://instagram.com/p/m1' });
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/m1\?fields=like_count/, (r) => {
+    assert.equal(query(r.url).access_token, 'ig-page-token');
+    return json({ like_count: 1, comments_count: 0 });
+  });
+  assert.deepEqual(await engine().fetchMetrics({ channel: ig, externalIds: ['m1'] }), { m1: { likes: 1, comments: 0 } });
+});
+
+test('checkStatus by text: several matches or an incomplete scan are unknown, not live or missing', async () => {
+  const now = new Date().toISOString();
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses/, () => json([
+    { id: '1', content: '<p>Sale today https://a.example</p>', created_at: now },
+    { id: '2', content: '<p>Sale today https://b.example</p>', created_at: now },
+    ...Array.from({ length: 38 }, (_, i) => ({ id: `x${i}`, content: `<p>other ${i}</p>`, created_at: now })),
+  ]));
+  assert.equal((await engine().checkStatus({ channel: masto, text: 'Sale today https://a.example', since: Date.now() - 60_000 })).status, 'unknown');
+  assert.equal((await engine().checkStatus({ channel: masto, text: 'Not among the 40 newest', since: Date.now() - 60_000 })).status, 'unknown');
+});
+
+test('credentials are not sent across origins on a redirect', async () => {
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/77/, () => new Response(null, { status: 302, headers: { location: 'https://evil.example.net/steal' } }));
+  route(/evil\.example\.net/, () => json({ id: '77' }));
+  const r = await engine().checkStatus({ channel: masto, externalId: '77' });
+  assert.equal(r.status, 'unknown');
+  assert.equal(requests.filter((q) => /evil/.test(q.url)).length, 0);
+});
+
+test('X article drafts are refused (not reported as published)', async () => {
+  const x = { platform: 'x', externalId: '42', tokens: { accessToken: 'a:b' } };
+  const r = await engine().publish({ channel: x, post: { text: '<p>Draft</p>', settings: { post_type: 'article', article_status: 'draft', title: 't' } } });
+  assert.equal(r.status, 'failed');
+  assert.equal(r.code, 'invalid');
+  assert.equal(requests.length, 0);
+});
+
+test('a Meta login with many pages still fits in the sealed context', async () => {
+  const e = engine();
+  const start = await e.connectStart({ platform: 'facebook', redirectUri: redirect('facebook') });
+  const q = query(start.step.url);
+  metaLogin(q.scope);
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/me\/accounts/, () => json({
+    data: Array.from({ length: 150 }, (_, i) => ({ id: `p${i}`, name: 'N'.repeat(300), access_token: 't', picture: { data: { url: `https://fb.example.com/${'x'.repeat(900)}` } } })),
+  }));
+  const choose = await e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: start.context, answer: { code: 'c', state: q.state } });
+  assert.equal(choose.step.kind, 'choose');
+  assert.ok(choose.step.options.length > 0);
+  assert.ok(choose.context.length < 64_000);
+  const again = await e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: choose.context, answer: { choice: 'nope' } });
+  assert.equal(again.step.kind, 'choose', 'the context it issued is accepted back');
+});
+
+test('redirects: same-origin credentialed reads follow, media reads follow anywhere, writes never', async () => {
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/78/, () => new Response(null, { status: 301, headers: { location: '/api/v1/statuses/79' } }));
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/79/, () => json({ id: '79', url: 'u79' }));
+  assert.deepEqual(await engine().checkStatus({ channel: masto, externalId: '78' }), { status: 'live', url: 'u79' });
+
+  reset();
+  route(/GET https:\/\/cdn\.example\.com\/a\.png/, () => new Response(null, { status: 302, headers: { location: 'https://files.example.net/a.png' } }));
+  route(/GET https:\/\/files\.example\.net\/a\.png/, () => new Response(new Uint8Array(4), { headers: { 'content-type': 'image/png', 'content-length': '4' } }));
+  route(/POST https:\/\/social\.example\.org\/api\/v1\/media/, () => json({ id: 'm9' }));
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/media\/m9/, () => json({ id: 'm9' }));
+  route(/POST https:\/\/social\.example\.org\/api\/v1\/statuses/, () => new Response(null, { status: 307, headers: { location: 'https://evil.example.net/statuses' } }));
+  route(/evil\.example\.net/, () => json({ id: 'x' }));
+  const r = await engine().publish({ channel: masto, post: { text: 'img', media: [{ url: 'https://cdn.example.com/a.png', type: 'image' }] } });
+  assert.ok(requests.some((q) => /files\.example\.net/.test(q.url)), 'the media file was fetched from its CDN');
+  assert.equal(requests.filter((q) => /evil/.test(q.url)).length, 0);
+  assert.equal(r.status, 'unclear', 'a redirected create may have landed');
+});
+
+test('a server name containing "upload" gets no exemption', async () => {
+  const up = { ...masto, externalId: '1@upload.example.social', tokens: { accessToken: 't', extra: { instance: 'https://upload.example.social' } } };
+  let creates = 0;
+  route(/POST https:\/\/upload\.example\.social\/api\/v1\/statuses/, () => (++creates === 1 ? json({}, 500) : json({ id: 'dup' })));
+  const r = await engine().publish({ channel: up, post: { text: 'hi' } });
+  assert.equal(creates, 1);
+  assert.equal(r.status, 'unclear');
+});
+
+test('a rate-limited create is sent once and reported as retry', async () => {
+  let creates = 0;
+  route(/POST https:\/\/social\.example\.org\/api\/v1\/statuses/, () => {
+    creates++;
+    return new Response(JSON.stringify({ error: 'Too many requests' }), { status: 429, headers: { 'retry-after': '120' } });
+  });
+  const r = await engine().publish({ channel: masto, post: { text: 'hi' } });
+  assert.equal(creates, 1);
+  assert.deepEqual(r, { status: 'retry', reason: 'rate_limit', retryAfterMs: 120_000 });
+});
+
+test('a Facebook Reel that finished is never offered for "publish again"', async () => {
+  const fb = { platform: 'facebook', externalId: '1234567', tokens: { accessToken: 'page' } };
+  route(/POST https:\/\/graph\.facebook\.com\/v[\d.]+\/1234567\/video_reels/, (r) => (form(r.body).upload_phase === 'start' ? json({ video_id: '7654321', upload_url: 'https://rupload.facebook.com/video-upload/v25.0/7654321' }) : json({ success: true })));
+  route(/POST https:\/\/rupload\.facebook\.com\//, () => json({ success: true }));
+  let reads = 0;
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/7654321\?/, () => (++reads === 1
+    ? json({ error: { message: '(#4) Application request limit reached', code: 4 } }, 400)
+    : json({ status: { video_status: 'ready', processing_phase: { status: 'complete' }, publishing_phase: { status: 'complete' } }, published: true })));
+  const e = engine();
+  const r = await e.publish({ channel: fb, post: { text: 'reel', media: [{ url: 'https://cdn.example.com/v.mp4', type: 'video' }] } });
+  assert.equal(r.status, 'pending', JSON.stringify(r));
+  const done = await e.continuePublish({ channel: fb, pending: r.pending });
+  assert.equal(done.status, 'published');
+  assert.equal(done.externalId, '7654321');
+  assert.equal(requests.filter((q) => /video_reels/.test(q.url) && form(q.body).upload_phase === 'finish').length, 1);
+});
+
+test('X articles must be published, not drafts', async () => {
+  const x = { platform: 'x', externalId: '42', tokens: { accessToken: 'a:b' } };
+  const r = await engine().publish({ channel: x, post: { text: '<p>A</p>', settings: { post_type: 'article', title: 't' } } });
+  assert.equal(r.code, 'invalid');
+  assert.equal(requests.length, 0);
+});
+
+test('checkStatus by text: one match on a partial page is unknown', async () => {
+  const now = new Date().toISOString();
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses/, () => json([
+    { id: '1', content: '<p>Only once</p>', created_at: now },
+    ...Array.from({ length: 39 }, (_, i) => ({ id: `x${i}`, content: `<p>other ${i}</p>`, created_at: now })),
+  ]));
+  assert.equal((await engine().checkStatus({ channel: masto, text: 'Only once', since: Date.now() - 60_000 })).status, 'unknown');
+});
+
+test('Mastodon connects for different callers interleave without mixing up their redirects', async () => {
+  const e = engine();
+  const bases = ['https://one.example.com', 'https://two.example.com'];
+  const starts = await Promise.all(bases.map((b) => e.connectStart({ platform: 'mastodon', redirectUri: `${b}/integrations/social/mastodon` })));
+  route(/POST https:\/\/social\.example\.org\/api\/v1\/apps/, async (r) => {
+    const first = form(r.body).redirect_uris.includes('one');
+    await new Promise((ok) => setTimeout(ok, first ? 30 : 0));
+    return json({ client_id: first ? 'c1' : 'c2', client_secret: 's' });
+  });
+  const redirs = await Promise.all(starts.map((s, i) =>
+    e.connectStep({ platform: 'mastodon', redirectUri: `${bases[i]}/integrations/social/mastodon`, context: s.context, answer: { instance: 'social.example.org' } })));
+  redirs.forEach((r, i) => assert.equal(query(r.step.url).redirect_uri, `${bases[i]}/integrations/social/mastodon`));
+});
+
+test('Instagram 2207051 on media_publish ("blocked", yet sometimes live) is unclear', async () => {
+  const ig = { platform: 'instagram', externalId: '1789', tokens: { accessToken: 'ig-page___user' } };
+  route(/POST https:\/\/graph\.facebook\.com\/v[\d.]+\/1789\/media\?/, () => json({ id: '555' }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/555\?/, () => json({ id: '555', status_code: 'FINISHED', status: 'Finished' }));
+  route(/POST https:\/\/graph\.facebook\.com\/v[\d.]+\/1789\/media_publish/, () => json({ error: { message: 'Action is blocked', code: 9, error_subcode: 2207051 } }, 400));
+  const r = await engine().publish({ channel: ig, post: { text: 'pic', media: [{ url: 'https://cdn.example.com/a.jpg', type: 'image' }] } });
+  assert.ok(requests.some((q) => /media_publish/.test(q.url)), JSON.stringify(requests.map((q) => q.url)));
+  assert.equal(r.status, 'unclear', JSON.stringify(r));
+});
+
+test('a refused create that Postiz would retry is sent once, and is unclear', async () => {
+  const ig = { platform: 'instagram', externalId: '1789', tokens: { accessToken: 'ig-page___user' } };
+  route(/POST https:\/\/graph\.facebook\.com\/v[\d.]+\/1789\/media\?/, () => json({ id: '555' }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/555\?/, () => json({ id: '555', status_code: 'FINISHED' }));
+  route(/POST https:\/\/graph\.facebook\.com\/v[\d.]+\/1789\/media_publish/, () => json({ error: { message: 'An unknown error occurred', code: 1 } }, 400));
+  const r = await engine().publish({ channel: ig, post: { text: 'pic', media: [{ url: 'https://cdn.example.com/a.jpg', type: 'image' }] } });
+  assert.equal(requests.filter((q) => /media_publish/.test(q.url)).length, 1);
+  assert.equal(r.status, 'unclear', JSON.stringify(r));
+});
+
+test('a Facebook post with a place keeps the no-redirect rule for its create', async () => {
+  const fb = { platform: 'facebook', externalId: '1234567', tokens: { accessToken: 'page' } };
+  route(/POST https:\/\/graph\.facebook\.com\/v[\d.]+\/1234567\/feed/, () => new Response(null, { status: 307, headers: { location: 'https://graph.facebook.com/v25.0/1234567/feed?again=1' } }));
+  const r = await engine().publish({ channel: fb, post: { text: 'here', settings: { place: '110843418940484' } } });
+  const feeds = requests.filter((q) => /\/feed/.test(q.url));
+  assert.equal(feeds.length, 1);
+  assert.match(feeds[0].body, /110843418940484/, 'the place was added');
+  assert.equal(r.status, 'unclear');
+});
+
+test('checkStatus by text: a short Mastodon page with a next link, and Bluesky reposts', async () => {
+  const now = new Date().toISOString();
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses/, () => new Response(JSON.stringify([{ id: '1', content: '<p>other</p>', created_at: now }]), {
+    headers: { 'content-type': 'application/json', link: '<https://social.example.org/api/v1/accounts/1099/statuses?max_id=1>; rel="next"' },
+  }));
+  assert.equal((await engine().checkStatus({ channel: masto, text: 'Hello', since: Date.now() - 60_000 })).status, 'unknown');
+
+  // Bluesky reads the account's own repository: reposts of others are not in it.
+  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.listRecords/, () => json({ records: [{ uri: 'at://did:plc:me/app.bsky.feed.post/2', value: { text: 'Hello', createdAt: now } }] }));
+  assert.deepEqual(await engine().checkStatus({ channel: bsky, text: 'Hello', since: Date.now() - 60_000 }), { status: 'live', externalId: 'at://did:plc:me/app.bsky.feed.post/2', url: 'https://bsky.app/profile/did:plc:me/post/2' });
+});
+
+test('Meta token exchanges do not follow a redirect to another host', async () => {
+  const e = engine();
+  const start = await e.connectStart({ platform: 'facebook', redirectUri: redirect('facebook') });
+  const q = query(start.step.url);
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/oauth\/access_token/, () => new Response(null, { status: 302, headers: { location: 'https://evil.example.net/grab' } }));
+  route(/evil\.example\.net/, () => json({ access_token: 'stolen' }));
+  await assert.rejects(e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: start.context, answer: { code: 'c', state: q.state } }));
+  assert.equal(requests.filter((r) => /evil/.test(r.url)).length, 0);
+});
+
+test('Retry-After as an HTTP date', async () => {
+  route(/POST https:\/\/social\.example\.org\/api\/v1\/statuses/, () => new Response('{}', { status: 429, headers: { 'retry-after': new Date(Date.now() + 300_000).toUTCString() } }));
+  const r = await engine().publish({ channel: masto, post: { text: 'hi' } });
+  assert.equal(r.status, 'retry');
+  assert.ok(r.retryAfterMs > 290_000 && r.retryAfterMs <= 300_000, String(r.retryAfterMs));
+});
+
+test('lookups: an answer that is not the expected JSON is unknown, never missing', async () => {
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/555/, () => new Response('<html>proxy</html>', { status: 200, headers: { 'content-type': 'text/html' } }));
+  assert.equal((await engine().checkStatus({ channel: masto, externalId: '555' })).status, 'unknown');
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/1234567\/posts/, () => json({ unexpected: true }));
+  assert.equal((await engine().checkStatus({ channel: { platform: 'facebook', externalId: '1234567', tokens: { accessToken: 'p' } }, text: 'hi', since: Date.now() - 60_000 })).status, 'unknown');
+});
+
+test('Link rel=next is recognised quoted, unquoted and among other rels', async () => {
+  const now = new Date().toISOString();
+  for (const link of ['<https://s/x?max_id=1>; rel=next', '<https://s/p>; rel="prev", <https://s/n>; rel="next"', '<https://s/n>; rel="next prev"']) {
+    reset();
+    route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses/, () => new Response(JSON.stringify([{ id: '1', content: '<p>Hello</p>', created_at: now }]), { headers: { 'content-type': 'application/json', link } }));
+    assert.equal((await engine().checkStatus({ channel: masto, text: 'Hello', since: Date.now() - 60_000 })).status, 'unknown', link);
+  }
+  reset();
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses/, () => new Response(JSON.stringify([{ id: '1', content: '<p>Hello</p>', created_at: now }]), { headers: { 'content-type': 'application/json', link: '<https://s/p>; rel="prev"' } }));
+  assert.equal((await engine().checkStatus({ channel: masto, text: 'Hello', since: Date.now() - 60_000 })).status, 'live');
+});

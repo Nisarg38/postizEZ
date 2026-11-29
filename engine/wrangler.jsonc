@@ -1,0 +1,28 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  // A stateless RPC Worker for embedding postizEZ's publishing in another
+  // Worker. Reachable only through a service binding to its "Engine"
+  // entrypoint: no workers.dev address, no Version/Preview URLs, no routes,
+  // and fetch() answers 404. No R2, KV, D1, Durable Object or Queue bindings,
+  // by design; test/engine.test.mjs fails if one is added.
+  "name": "postizez-engine",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-19",
+  // process.env is populated from secrets; Postiz providers read their app keys from it.
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": { "enabled": true },
+  // Same build-time shims as the self-host edition, plus the engine's own.
+  "alias": {
+    "@prisma/client": "../upstream/shims/prisma-client.ts",
+    "@temporalio/activity": "../upstream/shims/temporal-activity.ts",
+    "sharp": "../upstream/shims/sharp.ts",
+    "undici": "../upstream/shims/undici.ts",
+    "yup": "../upstream/shims/yup.ts",
+    "image-to-pdf": "../upstream/shims/image-to-pdf.ts"
+  }
+  // Secrets (wrangler secret put … -c engine/wrangler.jsonc): ENGINE_SECRET,
+  // and the app keys of the platforms you use: FACEBOOK_APP_ID/SECRET,
+  // X_API_KEY/SECRET, LINKEDIN_CLIENT_ID/SECRET.
+}
