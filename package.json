@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
+    "@atproto/api": "^0.15.27",
     "axios": "^1.21.1",
     "class-transformer": "^0.5.1",
     "class-validator": "^0.14.4",

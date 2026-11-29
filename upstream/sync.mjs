@@ -47,8 +47,14 @@ const resolveFile = (p) => {
   throw new Error(`sync: cannot resolve ${p}`);
 };
 
+// Vendored files that tsconfig.json "paths" replace with a shim: their own
+// npm imports are never bundled, so they need no installing.
+const tsconfig = readFileSync(join(root, 'tsconfig.json'), 'utf8');
+const shimmedFile = (f) => Object.keys(ALIASES).some((a) => f.startsWith(ALIASES[a]) && tsconfig.includes(`"${a}${f.slice(ALIASES[a].length).replace(/\.ts$/, '')}"`));
+
 const files = new Set();
 const npm = new Set();
+const needed = new Set();
 const queue = lock.providers.map((p) => `${SOCIAL}${p}.provider.ts`);
 const importRe = /(?:import|export)\s[^'"]*?from\s+['"]([^'"]+)['"]|import\(\s*['"]([^'"]+)['"]\s*\)|^\s*import\s+['"]([^'"]+)['"]/gm;
 
@@ -63,7 +69,11 @@ while (queue.length) {
     if (alias) queue.push(ALIASES[alias] + spec.slice(alias.length));
     else if (spec.startsWith('.')) queue.push(relative(cache, resolve(cache, dirname(file), spec)));
     else if (spec.startsWith('@gitroom/')) throw new Error(`sync: unknown alias ${spec} in ${file}`);
-    else npm.add(spec.startsWith('@') ? spec.split('/').slice(0, 2).join('/') : spec.split('/')[0]);
+    else {
+      const dep = spec.startsWith('@') ? spec.split('/').slice(0, 2).join('/') : spec.split('/')[0];
+      npm.add(dep);
+      if (!shimmedFile(file)) needed.add(dep);
+    }
   }
 }
 
@@ -89,9 +99,14 @@ writeFileSync(lockPath, JSON.stringify(lock, null, 2) + '\n');
 // Every npm import must be either installed or shimmed, so a new upstream
 // dependency fails here instead of at runtime.
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
-const wrangler = readFileSync(join(root, 'wrangler.jsonc'), 'utf8');
+// Shims live in the wrangler.jsonc "alias" of either Worker (the self-host
+// edition and engine/) and in tsconfig.json "paths".
+const shims = ['wrangler.jsonc', 'engine/wrangler.jsonc', 'tsconfig.json']
+  .filter((f) => existsSync(join(root, f)))
+  .map((f) => readFileSync(join(root, f), 'utf8'))
+  .join('\n');
 const missing = manifest.npmImports.filter(
-  (d) => !(pkg.dependencies || {})[d] && !wrangler.includes(`"${d}"`)
+  (d) => needed.has(d) && !(pkg.dependencies || {})[d] && !shims.includes(`"${d}"`)
 );
 console.log(`postiz ${lock.tag} @ ${lock.sha.slice(0, 7)}: ${files.size} files vendored`);
 if (missing.length) {

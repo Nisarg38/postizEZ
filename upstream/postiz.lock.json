@@ -6,6 +6,9 @@
     "facebook",
     "instagram",
     "x",
-    "reddit"
+    "reddit",
+    "bluesky",
+    "mastodon.custom",
+    "linkedin"
   ]
 }

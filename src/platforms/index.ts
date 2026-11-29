@@ -54,7 +54,13 @@ const registry: Record<string, () => SocialProvider> = {
 };
 
 const cache = new Map<string, SocialProvider>();
+/** The self-host edition's platforms. The engine adds more with registerProviders. */
 export const PLATFORMS = Object.keys(registry);
+
+/** Make more vendored providers available to provider() and validatePost(). PLATFORMS is unchanged. */
+export function registerProviders(more: Record<string, () => SocialProvider>) {
+  Object.assign(registry, more);
+}
 
 export function provider(platform: string): SocialProvider {
   const make = registry[platform];
@@ -76,6 +82,7 @@ export function configured(platform: string, env: Record<string, unknown>) {
   return (APP_KEYS[platform] || []).every((k) => !!env[k]);
 }
 export const appKeys = APP_KEYS;
+export const registerAppKeys = (more: Record<string, string[]>) => Object.assign(APP_KEYS, more);
 
 /** Settings Postiz's own UI always sends; filled in when the caller leaves them out. */
 const DEFAULT_SETTINGS: Record<string, Record<string, unknown>> = {
