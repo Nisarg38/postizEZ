@@ -440,8 +440,12 @@ test('checkStatus: by id, by text, and unknown', async () => {
   assert.deepEqual(await e.checkStatus({ channel: masto, text: 'Hello & welcome https://x.example', since: Date.now() - 60_000 }), { status: 'live', externalId: '901', url: 'u901' });
   assert.deepEqual(await e.checkStatus({ channel: masto, text: 'Never posted', since: Date.now() - 60_000 }), { status: 'missing' });
 
-  route(/GET https:\/\/public\.api\.bsky\.app\/xrpc\/app\.bsky\.feed\.getPosts/, () => json({ posts: [] }));
+  // Bluesky asks the account's own server (no AppView lag).
+  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.getRecord\?.*rkey=3kzz/, () => json({ error: 'RecordNotFound', message: 'Could not locate record' }, 400));
+  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.getRecord\?.*rkey=3kok/, () => json({ uri: 'at://did:plc:me/app.bsky.feed.post/3kok', value: { text: 'hi' } }));
   assert.deepEqual(await e.checkStatus({ channel: bsky, externalId: 'at://did:plc:me/app.bsky.feed.post/3kzz' }), { status: 'missing' });
+  assert.deepEqual(await e.checkStatus({ channel: bsky, externalId: 'at://did:plc:me/app.bsky.feed.post/3kok' }), { status: 'live', url: 'https://bsky.app/profile/did:plc:me/post/3kok' });
+  assert.equal((await e.checkStatus({ channel: bsky, externalId: 'at://did:plc:other/app.bsky.feed.post/3kok' })).status, 'unknown');
 
   route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1_9/, () => json({ error: { message: 'Unsupported get request', code: 100 } }, 400));
   assert.deepEqual(await e.checkStatus({ channel: { platform: 'facebook', externalId: 'p1', tokens: { accessToken: 'page' } }, externalId: 'p1_9' }), { status: 'missing' });
@@ -731,10 +735,9 @@ test('checkStatus by text: a short Mastodon page with a next link, and Bluesky r
   }));
   assert.equal((await engine().checkStatus({ channel: masto, text: 'Hello', since: Date.now() - 60_000 })).status, 'unknown');
 
-  route(/GET https:\/\/public\.api\.bsky\.app\/xrpc\/app\.bsky\.feed\.getAuthorFeed/, () => json({
-    feed: [{ post: { uri: 'at://did:plc:other/app.bsky.feed.post/1', author: { did: 'did:plc:other' }, record: { text: 'Hello', createdAt: now }, indexedAt: now }, reason: { $type: 'app.bsky.feed.defs#reasonRepost' } }],
-  }));
-  assert.deepEqual(await engine().checkStatus({ channel: bsky, text: 'Hello', since: Date.now() - 60_000 }), { status: 'missing' });
+  // Bluesky reads the account's own repository: reposts of others are not in it.
+  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.listRecords/, () => json({ records: [{ uri: 'at://did:plc:me/app.bsky.feed.post/2', value: { text: 'Hello', createdAt: now } }] }));
+  assert.deepEqual(await engine().checkStatus({ channel: bsky, text: 'Hello', since: Date.now() - 60_000 }), { status: 'live', externalId: 'at://did:plc:me/app.bsky.feed.post/2', url: 'https://bsky.app/profile/did:plc:me/post/2' });
 });
 
 test('Meta token exchanges do not follow a redirect to another host', async () => {
@@ -752,4 +755,23 @@ test('Retry-After as an HTTP date', async () => {
   const r = await engine().publish({ channel: masto, post: { text: 'hi' } });
   assert.equal(r.status, 'retry');
   assert.ok(r.retryAfterMs > 290_000 && r.retryAfterMs <= 300_000, String(r.retryAfterMs));
+});
+
+test('lookups: an answer that is not the expected JSON is unknown, never missing', async () => {
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/555/, () => new Response('<html>proxy</html>', { status: 200, headers: { 'content-type': 'text/html' } }));
+  assert.equal((await engine().checkStatus({ channel: masto, externalId: '555' })).status, 'unknown');
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/1234567\/posts/, () => json({ unexpected: true }));
+  assert.equal((await engine().checkStatus({ channel: { platform: 'facebook', externalId: '1234567', tokens: { accessToken: 'p' } }, text: 'hi', since: Date.now() - 60_000 })).status, 'unknown');
+});
+
+test('Link rel=next is recognised quoted, unquoted and among other rels', async () => {
+  const now = new Date().toISOString();
+  for (const link of ['<https://s/x?max_id=1>; rel=next', '<https://s/p>; rel="prev", <https://s/n>; rel="next"', '<https://s/n>; rel="next prev"']) {
+    reset();
+    route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses/, () => new Response(JSON.stringify([{ id: '1', content: '<p>Hello</p>', created_at: now }]), { headers: { 'content-type': 'application/json', link } }));
+    assert.equal((await engine().checkStatus({ channel: masto, text: 'Hello', since: Date.now() - 60_000 })).status, 'unknown', link);
+  }
+  reset();
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses/, () => new Response(JSON.stringify([{ id: '1', content: '<p>Hello</p>', created_at: now }]), { headers: { 'content-type': 'application/json', link: '<https://s/p>; rel="prev"' } }));
+  assert.equal((await engine().checkStatus({ channel: masto, text: 'Hello', since: Date.now() - 60_000 })).status, 'live');
 });

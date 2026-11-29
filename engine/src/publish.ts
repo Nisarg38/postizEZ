@@ -18,7 +18,7 @@ const INLINE_STEPS = 6;
 const RATE_LIMIT_AFTER_MS = 10 * 60_000;
 
 /** `wrote`: an earlier step already sent a publishing write that went through (e.g. the first of several Facebook stories). */
-type Pending = { pendingData: unknown; wrote?: boolean };
+type Pending = { pendingData: unknown; wrote?: boolean; warning?: string };
 
 export function postOf(platform: string, post: EnginePost): PublishPost {
   if (!post || typeof post !== 'object' || typeof post.text !== 'string') throw new EngineError('invalid', 'post needs text (a string)');
@@ -65,7 +65,7 @@ export async function continuePublish(env: Env, channel: ChannelRef, pending: st
   providerFor(channel.platform, env as any);
   const blob = await unseal<Pending>(env.ENGINE_SECRET, 'pending', binding(channel), pending);
   return tracked((sent) =>
-    settle(env, channel, a, { id: '', postId: '', releaseURL: '', status: 'pending', pendingData: blob.pendingData }, sent, { continuing: true, wrote: !!blob.wrote })
+    settle(env, channel, a, { id: '', postId: '', releaseURL: '', status: 'pending', pendingData: blob.pendingData }, sent, { continuing: true, wrote: !!blob.wrote, note: blob.warning })
   );
 }
 
@@ -88,7 +88,7 @@ async function settle(
   let wrote = !!o.wrote || sent.okPublishWrites > 0;
   const later = async (retryAfterMs = CHECK_AFTER_MS): Promise<PublishResult> => ({
     status: 'pending',
-    pending: await seal(env.ENGINE_SECRET, 'pending', binding(channel), { pendingData: data, ...(wrote ? { wrote } : {}) } satisfies Pending, PENDING_TTL_MS),
+    pending: await seal(env.ENGINE_SECRET, 'pending', binding(channel), { pendingData: data, ...(wrote ? { wrote } : {}), ...(o.note ? { warning: o.note.slice(0, 500) } : {}) } satisfies Pending, PENDING_TTL_MS),
     retryAfterMs,
   });
   for (let i = 0; i < INLINE_STEPS; i++) {
