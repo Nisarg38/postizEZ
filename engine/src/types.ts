@@ -28,7 +28,9 @@ export type ChannelRef = { platform: Platform; externalId: string; tokens: Chann
  * every method that uses app keys; without it the engine's secrets are used.
  * Bluesky and Mastodon use no app keys and refuse it. The secret is never
  * logged or returned; in a connect it travels only inside the sealed context.
- * A channel connected with an app must be used with that same app.
+ * A channel connected with an app must be used with that same app. Leave the
+ * field out for the engine's keys; null or a malformed value is refused. Keys
+ * must have the platform's shape (docs/engine.md#per-call-app-credentials).
  */
 export type AppCredentials = { clientId: string; clientSecret: string };
 
@@ -119,8 +121,14 @@ export interface Engine {
   publish(req: { channel: ChannelRef; post: EnginePost; app?: AppCredentials }): Promise<PublishResult>;
   /** (added) Carries on a `pending` publish. Pass the same `app` (added) as the publish, if any. */
   continuePublish(req: { channel: ChannelRef; pending: string; app?: AppCredentials }): Promise<PublishResult>;
-  /** After an unclear failure: is the post live on the platform? Read-only. `app` (added). */
-  checkStatus(req: { channel: ChannelRef; externalId?: string; text?: string; since?: number; app?: AppCredentials }): Promise<StatusResult>;
+  /**
+   * After an unclear failure: is the post live on the platform? Read-only. `app` (added).
+   * `post` (added): the post as it was passed to publish (its text is used when `text` is left
+   * out). By text, X, Facebook and Instagram answer `missing` only when `post` shows a kind of
+   * post that is in the list the engine searches (not a story, an X article, or a Facebook video
+   * or Reel); otherwise no match is `unknown`.
+   */
+  checkStatus(req: { channel: ChannelRef; externalId?: string; text?: string; since?: number; post?: EnginePost; app?: AppCredentials }): Promise<StatusResult>;
   /** Returns new tokens; the app re-encrypts and stores them. Throws EngineError "reconnect" when the platform has no refresh. `app` (added). */
   refreshToken(req: { channel: ChannelRef; app?: AppCredentials }): Promise<ChannelTokens>;
   /** First step of connecting an account. `app` (added): kept, sealed, in `context` for the later steps. */

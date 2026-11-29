@@ -298,6 +298,16 @@ test('connect Instagram: sign-in, then pick the linked account', async () => {
 const masto = { platform: 'mastodon', externalId: '1099@social.example.org', tokens: { accessToken: 'masto-access', extra: { instance: 'https://social.example.org' } } };
 const bsky = { platform: 'bluesky', externalId: 'did:plc:me', tokens: { accessToken: 'bsky-access', extra: { service: 'https://bsky.social', identifier: 'me.bsky.social', appPassword: 'app-pw' } } };
 const CID = 'bafyreie5737gdxlw5i64vzichcalba3z2v5n6icifvx5xytvske7mr3hpm';
+const B32 = '234567abcdefghijklmnopqrstuvwxyz';
+/** A Bluesky record key (TID) for a time: what a PDS gives a post written then. */
+const tid = (ms, clock = 0) => {
+  let n = (BigInt(Math.floor(ms)) * 1000n << 10n) | BigInt(clock);
+  let out = '';
+  for (let i = 0; i < 13; i++) { out = B32[Number(n & 31n)] + out; n >>= 5n; }
+  return out;
+};
+/** Mastodon's verify_credentials: the token is the channel's own account. */
+const mastoMe = (id = '1099') => route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/verify_credentials/, () => json({ id, username: 'tester' }));
 /** The account's DID document in the PLC directory: its repository lives on `pds`. */
 const plc = (pds = 'https://bsky.social', did = 'did:plc:me') =>
   route(new RegExp(`GET https://plc\\.directory/${did.replace(/[.:]/g, (c) => `\\${c}`)}$`), () =>
@@ -434,6 +444,7 @@ test('checkStatus: by id, by text, and unknown', async () => {
   const e = engine();
   route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/555/, () => json({ id: '555', url: 'https://social.example.org/@tester/555' }));
   route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/556/, () => json({ error: 'Record not found' }, 404));
+  mastoMe();
   assert.deepEqual(await e.checkStatus({ channel: masto, externalId: '555' }), { status: 'live', url: 'https://social.example.org/@tester/555' });
   assert.deepEqual(await e.checkStatus({ channel: masto, externalId: '556' }), { status: 'missing' });
 
@@ -744,8 +755,9 @@ test('checkStatus by text: a short Mastodon page with a next link, and Bluesky r
 
   // Bluesky reads the account's own repository: reposts of others are not in it.
   plc();
-  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.listRecords/, () => json({ records: [{ uri: 'at://did:plc:me/app.bsky.feed.post/2', value: { text: 'Hello', createdAt: now } }] }));
-  assert.deepEqual(await engine().checkStatus({ channel: bsky, text: 'Hello', since: Date.now() - 60_000 }), { status: 'live', externalId: 'at://did:plc:me/app.bsky.feed.post/2', url: 'https://bsky.app/profile/did:plc:me/post/2' });
+  const key = tid(Date.now());
+  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.listRecords/, () => json({ records: [{ uri: `at://did:plc:me/app.bsky.feed.post/${key}`, value: { text: 'Hello', createdAt: now } }] }));
+  assert.deepEqual(await engine().checkStatus({ channel: bsky, text: 'Hello', since: Date.now() - 60_000 }), { status: 'live', externalId: `at://did:plc:me/app.bsky.feed.post/${key}`, url: `https://bsky.app/profile/did:plc:me/post/${key}` });
 });
 
 test('Meta token exchanges do not follow a redirect to another host', async () => {
@@ -793,14 +805,6 @@ test('Link rel=next is recognised quoted, unquoted and among other rels', async 
 const fb = { platform: 'facebook', externalId: 'p1', tokens: { accessToken: 'page' } };
 const li = { platform: 'linkedin', externalId: 'abc', tokens: { accessToken: 't' } };
 const xch = { platform: 'x', externalId: '42', tokens: { accessToken: 'user-token:user-secret' } };
-const B32 = '234567abcdefghijklmnopqrstuvwxyz';
-/** A Bluesky record key (TID) for a time: what a PDS gives a post written then. */
-const tid = (ms, clock = 0) => {
-  let n = (BigInt(Math.floor(ms)) * 1000n << 10n) | BigInt(clock);
-  let out = '';
-  for (let i = 0; i < 13; i++) { out = B32[Number(n & 31n)] + out; n >>= 5n; }
-  return out;
-};
 const rec = (rkey, text, createdAt = new Date().toISOString()) => ({ uri: `at://did:plc:me/app.bsky.feed.post/${rkey}`, cid: CID, value: { $type: 'app.bsky.feed.post', text, createdAt } });
 const since = () => Date.now() - 60_000;
 
@@ -842,6 +846,9 @@ test('lookups: ambiguous HTTP and provider errors are unknown, never missing', a
   assert.deepEqual(await engine().checkStatus({ channel: xch, externalId: '114' }), { status: 'live', url: 'https://x.com/i/status/114' });
   // The documented answers still are missing.
   route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/558/, () => json({ error: 'Record not found' }, 404));
+  mastoMe('someone-else');
+  await unknown({ channel: masto, externalId: '558' }, 'the token is not this account\'s: the 404 may be a status it cannot see');
+  mastoMe();
   assert.deepEqual(await engine().checkStatus({ channel: masto, externalId: '558' }), { status: 'missing' });
   route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.getRecord\?.*rkey=agone/, () => json({ error: 'RecordNotFound', message: 'Could not locate record' }, 400));
   assert.deepEqual(await engine().checkStatus({ channel: bsky, externalId: 'at://did:plc:me/app.bsky.feed.post/agone' }), { status: 'missing' });
@@ -927,7 +934,9 @@ test('lookups: malformed entries and partial answers are unknown', async () => {
   timeline({ data: [{ id: '1' }], meta: { result_count: 1 } });
   assert.equal(await xText(), 'unknown', 'a tweet without text or time');
   timeline({ meta: { result_count: 0 } });
-  assert.equal(await xText(), 'missing', 'X says: no posts in the window');
+  assert.equal(await xText(), 'unknown', 'without the post, it may have been an article, which the timeline does not hold');
+  assert.equal((await engine().checkStatus({ channel: xch, text: 'Hello', since: since(), post: { text: 'Hello' } })).status, 'missing', 'X says: no posts in the window');
+  assert.equal((await engine().checkStatus({ channel: xch, since: since(), post: { text: 'Hello', settings: { post_type: 'article', article_status: 'published' } } })).status, 'unknown', 'an article');
   timeline({ data: [{ id: '7', text: 'Hello', created_at: new Date().toISOString() }], meta: { result_count: 1 } });
   assert.deepEqual(await engine().checkStatus({ channel: xch, text: 'Hello', since: since() }), { status: 'live', externalId: '7', url: 'https://x.com/i/status/7' });
 });
@@ -1044,8 +1053,11 @@ test('a Reel whose cover upload fails is pending, then published with the warnin
 
 // ── Per-call app credentials ─────────────────────────────────────────────────
 
-const APP_A = { clientId: 'app-a-id', clientSecret: 'app-a-secret-value' };
-const APP_B = { clientId: 'app-b-id', clientSecret: 'app-b-secret-value' };
+const APP_A = { clientId: 'appAid0001', clientSecret: 'appAsecretValue00001' };
+const APP_B = { clientId: 'appBid0002', clientSecret: 'appBsecretValue00002' };
+const META_A = { clientId: '1000000001', clientSecret: 'metaAsecretValue0001' };
+const META_B = { clientId: '1000000002', clientSecret: 'metaBsecretValue0002' };
+const SECRET = /app[AB]secretValue|meta[AB]secretValue/;
 const consumerKey = (r) => /oauth_consumer_key="([^"]+)"/.exec(r.headers.authorization || '')?.[1];
 const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
 
@@ -1061,12 +1073,12 @@ test('per-call app: interleaved X publishes each sign with their own app, withou
   const results = await Promise.all(calls.map((app, i) => e.publish({ channel: xch, post: { text: `post ${i}` }, ...(app ? { app } : {}) })));
   results.forEach((r) => assert.equal(r.status, 'published', JSON.stringify(r)));
   const keys = requests.filter((q) => /2\/tweets/.test(q.url)).map((q) => [JSON.parse(q.body).text, consumerKey(q)]).sort();
-  assert.deepEqual(keys, [['post 0', 'app-a-id'], ['post 1', 'app-b-id'], ['post 2', 'test-x-key'], ['post 3', 'app-a-id'], ['post 4', 'app-b-id']]);
+  assert.deepEqual(keys, [['post 0', APP_A.clientId], ['post 1', APP_B.clientId], ['post 2', 'test-x-key'], ['post 3', APP_A.clientId], ['post 4', APP_B.clientId]]);
   // The signature uses the secret, but no request carries it, and the environment never held it.
-  for (const q of requests) assert.doesNotMatch(JSON.stringify(q), /app-[ab]-secret-value/);
+  for (const q of requests) assert.doesNotMatch(JSON.stringify(q), SECRET);
   assert.equal(process.env.X_API_KEY, 'test-x-key');
   assert.equal(process.env.X_API_SECRET, 'test-x-secret');
-  assert.doesNotMatch(JSON.stringify(process.env), /app-[ab]-/);
+  assert.doesNotMatch(JSON.stringify(process.env), /app[AB]|meta[AB]/);
 
   // checkStatus and fetchMetrics on X sign with the call's app too.
   reset();
@@ -1077,7 +1089,7 @@ test('per-call app: interleaved X publishes each sign with their own app, withou
     e.fetchMetrics({ channel: xch, externalIds: ['114'], app: APP_B }),
     e.checkStatus({ channel: xch, externalId: '114' }),
   ]);
-  assert.deepEqual(requests.map((q) => [new URL(q.url).pathname, consumerKey(q)]).sort(), [['/2/tweets', 'app-b-id'], ['/2/tweets/114', 'app-a-id'], ['/2/tweets/114', 'test-x-key']]);
+  assert.deepEqual(requests.map((q) => [new URL(q.url).pathname, consumerKey(q)]).sort(), [['/2/tweets', APP_B.clientId], ['/2/tweets/114', APP_A.clientId], ['/2/tweets/114', 'test-x-key']]);
 });
 
 test('per-call app: works without engine keys, and interleaved LinkedIn connects keep their own app', async () => {
@@ -1087,8 +1099,8 @@ test('per-call app: works without engine keys, and interleaved LinkedIn connects
   const starts = await Promise.all(apps.map((app) => bare.connectStart({ platform: 'linkedin', redirectUri: redirect('linkedin'), app })));
   starts.forEach((s, i) => assert.equal(query(s.step.url).client_id, apps[i].clientId));
   for (const s of starts) {
-    assert.doesNotMatch(JSON.stringify(s), /secret-value/);
-    assert.doesNotMatch(Buffer.from(s.context.slice(3), 'base64url').toString('latin1'), /app-[ab]-/, 'the sealed context is encrypted');
+    assert.doesNotMatch(JSON.stringify(s), SECRET);
+    assert.doesNotMatch(Buffer.from(s.context.slice(3), 'base64url').toString('latin1'), /app[AB]|meta[AB]/, 'the sealed context is encrypted');
   }
 
   route(/POST https:\/\/www\.linkedin\.com\/oauth\/v2\/accessToken/, async (r) => {
@@ -1123,19 +1135,19 @@ test('per-call app: works without engine keys, and interleaved LinkedIn connects
 
 test('per-call app: a Meta connect keeps its app through the page pick', async () => {
   const e = engine();
-  const start = await e.connectStart({ platform: 'facebook', redirectUri: redirect('facebook'), app: APP_A });
+  const start = await e.connectStart({ platform: 'facebook', redirectUri: redirect('facebook'), app: META_A });
   const q = query(start.step.url);
-  assert.equal(q.client_id, APP_A.clientId);
+  assert.equal(q.client_id, META_A.clientId);
   metaLogin(q.scope);
   const choose = await e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: start.context, answer: { code: 'fb-code', state: q.state } });
   const exchange = requests.filter((r) => /oauth\/access_token/.test(r.url)).map((r) => query(r.url));
   assert.ok(exchange.length >= 1);
   for (const x of exchange) {
-    assert.equal(x.client_id, APP_A.clientId);
-    assert.equal(x.client_secret, APP_A.clientSecret);
+    assert.equal(x.client_id, META_A.clientId);
+    assert.equal(x.client_secret, META_A.clientSecret);
   }
-  assert.doesNotMatch(JSON.stringify(choose), /secret-value/);
-  await rejects(e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: choose.context, answer: { choice: 'p2' }, app: APP_B }), 'invalid');
+  assert.doesNotMatch(JSON.stringify(choose), SECRET);
+  await rejects(e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: choose.context, answer: { choice: 'p2' }, app: META_B }), 'invalid');
   const done = await e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: choose.context, answer: { choice: 'p2' } });
   assert.equal(done.step.kind, 'done');
 });
@@ -1149,11 +1161,11 @@ test('per-call app: a pending publish continues only with the app it started wit
     ? json({ status: { video_status: 'processing', publishing_phase: { status: 'not_started' } }, published: false })
     : json({ status: { video_status: 'ready', processing_phase: { status: 'complete' }, publishing_phase: { status: 'complete' } }, published: true })));
   const e = engine();
-  const r = await e.publish({ channel: page, post: { text: 'reel', media: [{ url: 'https://cdn.example.com/v.mp4', type: 'video' }] }, app: APP_A });
+  const r = await e.publish({ channel: page, post: { text: 'reel', media: [{ url: 'https://cdn.example.com/v.mp4', type: 'video' }] }, app: META_A });
   assert.equal(r.status, 'pending', JSON.stringify(r));
   await rejects(e.continuePublish({ channel: page, pending: r.pending }), 'expired');
-  await rejects(e.continuePublish({ channel: page, pending: r.pending, app: APP_B }), 'expired');
-  assert.equal((await e.continuePublish({ channel: page, pending: r.pending, app: APP_A })).status, 'published');
+  await rejects(e.continuePublish({ channel: page, pending: r.pending, app: META_B }), 'expired');
+  assert.equal((await e.continuePublish({ channel: page, pending: r.pending, app: META_A })).status, 'published');
 });
 
 test('per-call app: refused where it does not apply or is malformed, without echoing it', async () => {
@@ -1162,7 +1174,7 @@ test('per-call app: refused where it does not apply or is malformed, without ech
   const r = await e.publish({ channel: xch, post: { text: 'hi' }, app: bad });
   assert.equal(r.status, 'failed');
   assert.equal(r.code, 'invalid');
-  assert.doesNotMatch(JSON.stringify(r), /secret-value/);
+  assert.doesNotMatch(JSON.stringify(r), SECRET);
   for (const app of [{ clientId: 'id' }, 'id:secret', { clientId: '', clientSecret: 's' }, { clientId: 'a\r\nb', clientSecret: 's' }]) {
     assert.equal((await e.publish({ channel: xch, post: { text: 'hi' }, app })).code, 'invalid', JSON.stringify(app));
   }
@@ -1189,21 +1201,161 @@ test('per-call app: a secret echoed by the platform is not returned or logged', 
     route(/POST https:\/\/www\.linkedin\.com\/oauth\/v2\/accessToken/, (r) => json({ error: 'invalid_client', error_description: `bad client secret ${form(r.body).client_secret} (plain)` }, 401));
     // The request carries no app: the secret is only in the sealed context, and is still cut out.
     await assert.rejects(e.connectStep({ platform: 'linkedin', redirectUri: redirect('linkedin'), context: start.context, answer: { code: 'c', state: query(start.step.url).state } }), (err) => {
-      assert.doesNotMatch(String(err.message), /secret-value/);
+      assert.doesNotMatch(String(err.message), SECRET);
       return true;
     });
     route(/POST https:\/\/api\.(twitter|x)\.com\/2\/tweets/, () => json({ title: 'Forbidden', detail: `app ${APP_B.clientSecret} is suspended` }, 403));
     const r = await e.publish({ channel: xch, post: { text: 'hi' }, app: APP_B });
     assert.equal(r.status, 'failed');
-    assert.doesNotMatch(JSON.stringify(r), /secret-value/);
+    assert.doesNotMatch(JSON.stringify(r), SECRET);
     route(/POST https:\/\/www\.linkedin\.com\/oauth\/v2\/accessToken/, () => json({ error: `no such secret ${APP_A.clientSecret}` }, 500));
     await assert.rejects(e.refreshToken({ channel: { ...li, tokens: { accessToken: 'old', refreshToken: 'rt' } }, app: APP_A }), (err) => {
-      assert.doesNotMatch(String(err.message), /secret-value/);
+      assert.doesNotMatch(String(err.message), SECRET);
       return true;
     });
   } finally {
     process.stdout.write = write;
   }
   assert.ok(lines.length >= 3);
-  for (const l of lines) assert.doesNotMatch(l, /app-[ab]-/);
+  for (const l of lines) assert.doesNotMatch(l, /app[AB]|meta[AB]/);
+});
+
+// ── Regressions from the second review ───────────────────────────────────────
+
+import { createHmac } from 'node:crypto';
+/** Checks an OAuth 1.0a HMAC-SHA1 signature against the app secret it should have been signed with. */
+const signedWith = (r, consumerSecret, tokenSecret) => {
+  const pct = (v) => encodeURIComponent(v).replace(/[!*'()]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  const oauth = Object.fromEntries([...r.headers.authorization.slice(6).matchAll(/([\w]+)="([^"]*)"/g)].map((m) => [m[1], decodeURIComponent(m[2])]));
+  const u = new URL(r.url);
+  const params = [...Object.entries(oauth).filter(([k]) => k !== 'oauth_signature'), ...u.searchParams.entries()].map(([k, v]) => [pct(k), pct(v)]).sort((a, b) => (a[0] === b[0] ? (a[1] < b[1] ? -1 : 1) : a[0] < b[0] ? -1 : 1));
+  const base = [r.method, pct(u.origin + u.pathname), pct(params.map(([k, v]) => `${k}=${v}`).join('&'))].join('&');
+  return createHmac('sha1', `${pct(consumerSecret)}&${pct(tokenSecret)}`).update(base).digest('base64') === oauth.oauth_signature;
+};
+
+test('X lookups: absence needs a direct 200 JSON answer; requests are signed with the call\'s app', async () => {
+  const gone = { errors: [{ type: 'https://api.twitter.com/2/problems/resource-not-found', resource_type: 'tweet', resource_id: '111', parameter: 'id' }] };
+  route(/GET https:\/\/api\.x\.com\/2\/tweets\/111/, () => new Response(JSON.stringify(gone), { status: 302, headers: { 'content-type': 'application/json', location: 'https://api.x.com/2/tweets/112' } }));
+  assert.equal((await engine().checkStatus({ channel: xch, externalId: '111' })).status, 'unknown', 'a redirect');
+  route(/GET https:\/\/api\.x\.com\/2\/tweets\/111/, () => new Response(JSON.stringify(gone), { status: 200, headers: { 'content-type': 'text/plain; note=application/json' } }));
+  assert.equal((await engine().checkStatus({ channel: xch, externalId: '111' })).status, 'unknown', 'not declared JSON');
+  route(/GET https:\/\/api\.x\.com\/2\/tweets\/111/, () => json(gone, 404));
+  assert.equal((await engine().checkStatus({ channel: xch, externalId: '111' })).status, 'unknown', 'a 404');
+  route(/GET https:\/\/api\.x\.com\/2\/tweets\/111/, (r) => {
+    assert.ok(signedWith(r, APP_A.clientSecret, 'user-secret'), 'signed with the per-call secret');
+    return json(gone);
+  });
+  assert.equal((await engine().checkStatus({ channel: xch, externalId: '111', app: APP_A })).status, 'missing');
+  route(/GET https:\/\/api\.x\.com\/2\/tweets\/111/, (r) => {
+    assert.ok(signedWith(r, 'test-x-secret', 'user-secret'), 'signed with the engine secret');
+    return json(gone);
+  });
+  assert.equal((await engine().checkStatus({ channel: xch, externalId: '111' })).status, 'missing');
+});
+
+test('lists that can prove absence: strict JSON, no redirect, no error envelope, strict times', async () => {
+  const fbPost = { text: 'Hello' };
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1\/posts/, () => json({ error: { code: 190 }, data: [], paging: { next: null } }));
+  assert.equal((await engine().checkStatus({ channel: fb, since: since(), post: fbPost })).status, 'unknown', 'an error envelope with an empty list');
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1\/posts/, () => json({ data: [], paging: { next: null } }));
+  assert.equal((await engine().checkStatus({ channel: fb, since: since(), post: fbPost })).status, 'unknown', 'paging.next null');
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1\/posts/, () => json({ data: [{ id: 'p1_1', message: 'x', created_time: '1' }] }));
+  assert.equal((await engine().checkStatus({ channel: fb, since: since(), post: fbPost })).status, 'unknown', 'a time that is not ISO 8601');
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1\/posts/, () => json({ data: [{ id: 'p1_1', message: 'Other', created_time: new Date().toISOString().replace('Z', '+0000').replace(/\.\d+/, '') }] }));
+  assert.equal((await engine().checkStatus({ channel: fb, since: since(), post: fbPost })).status, 'missing', 'Graph\'s own time format, no match, complete list');
+
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses\?limit/, () => new Response(null, { status: 301, headers: { location: '/api/v1/accounts/1099/statuses?again=1' } }));
+  route(/again=1/, () => new Response('[]', { headers: { 'content-type': 'text/plain', link: '<https://s/n>; rel' } }));
+  assert.equal((await engine().checkStatus({ channel: masto, text: 'Hello', since: since() })).status, 'unknown', 'a redirected list');
+  assert.equal(requests.filter((q) => /again=1/.test(q.url)).length, 0);
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses\?limit/, () => new Response('[]', { headers: { 'content-type': 'text/plain' } }));
+  assert.equal((await engine().checkStatus({ channel: masto, text: 'Hello', since: since() })).status, 'unknown', 'not declared JSON');
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses\?limit/, () => new Response('[]', { headers: { 'content-type': 'application/json', link: '<https://s/n>; rel' } }));
+  assert.equal((await engine().checkStatus({ channel: masto, text: 'Hello', since: since() })).status, 'unknown', 'rel without a value');
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses\?limit/, () => new Response('[]', { headers: { 'content-type': 'application/json' } }));
+  assert.equal((await engine().checkStatus({ channel: masto, text: 'Hello', since: since() })).status, 'missing', 'an empty, complete list');
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/559/, () => new Response(JSON.stringify({ error: 'Record not found' }), { status: 404, headers: { 'content-type': 'application/json-patch+json.invalid' } }));
+  mastoMe();
+  assert.equal((await engine().checkStatus({ channel: masto, externalId: '559' })).status, 'unknown', 'a malformed media type');
+});
+
+test('by text, missing needs a kind of post that is in the searched list', async () => {
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1\/posts/, () => json({ data: [] }));
+  const fbAsk = (post) => engine().checkStatus({ channel: fb, since: since(), text: 'Hello', ...(post ? { post } : {}) });
+  assert.equal((await fbAsk()).status, 'unknown', 'kind not given');
+  assert.equal((await fbAsk({ text: 'Hello', settings: { post_type: 'story' }, media: [{ url: 'https://cdn.example.com/a.jpg', type: 'image' }] })).status, 'unknown', 'a story');
+  assert.equal((await fbAsk({ text: 'Hello', media: [{ url: 'https://cdn.example.com/v.mp4', type: 'video' }] })).status, 'unknown', 'a Reel');
+  assert.equal((await fbAsk({ text: 'Hello', media: [{ url: 'https://cdn.example.com/v.mp4', type: 'video' }], settings: { as_reel: false } })).status, 'unknown', 'a Page video');
+  assert.equal((await fbAsk({ text: 'Hello', media: [{ url: 'https://cdn.example.com/a.jpg', type: 'image' }] })).status, 'missing', 'a photo post');
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/ig1\/media/, () => json({ data: [] }));
+  const ig = { platform: 'instagram', externalId: 'ig1', tokens: { accessToken: 'a___b' } };
+  assert.equal((await engine().checkStatus({ channel: ig, since: since(), post: { text: 'Hello', settings: { post_type: 'story' } } })).status, 'unknown', 'an Instagram story');
+  assert.equal((await engine().checkStatus({ channel: ig, since: since(), post: { text: 'Hello' } })).status, 'missing', 'an Instagram post');
+  // A match is live whatever the kind.
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1\/posts/, () => json({ data: [{ id: 'p1_3', message: 'Hello', created_time: new Date().toISOString() }] }));
+  assert.equal((await fbAsk()).status, 'live');
+});
+
+test('Bluesky: the DID document must pass the SDK\'s checks; keys get clock slack', async () => {
+  const doc = (extra) => route(/GET https:\/\/plc\.directory\//, () => json({ id: 'did:plc:me', service: [{ id: '#atproto_pds', type: 'AtprotoPersonalDataServer', serviceEndpoint: 'https://pds.example.net' }], ...extra }));
+  route(/pds\.example\.net\/xrpc\/com\.atproto\.repo\.getRecord/, () => json({ error: 'RecordNotFound' }, 400));
+  const ask = () => engine().checkStatus({ channel: bsky, externalId: 'at://did:plc:me/app.bsky.feed.post/3k' });
+  doc({ alsoKnownAs: 'not-a-list' });
+  assert.equal((await ask()).status, 'unknown', 'a document the SDK would reject (so it would write to the login server)');
+  doc({ service: [{ id: '#atproto_pds', type: 'AtprotoPersonalDataServer', serviceEndpoint: 'https://pds.example.net' }, { id: 5 }] });
+  assert.equal((await ask()).status, 'unknown', 'a malformed service entry');
+  doc({});
+  assert.equal((await ask()).status, 'missing');
+
+  // The PDS clock may run behind: a key five minutes before `since` still counts as in the window.
+  reset();
+  plc();
+  const now = Date.now();
+  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.listRecords/, () => json({ records: [rec(tid(now - 5 * 60_000), 'Hello'), rec(tid(now - 3600_000), 'Old')], cursor: 'c' }));
+  assert.equal((await engine().checkStatus({ channel: bsky, text: 'Hello', since: now })).status, 'live');
+});
+
+test('per-call app: null is not "none", and secrets that could change a URL are refused', async () => {
+  for (const app of [null, { clientId: '1000000001', clientSecret: 'abc&redirect_uri=x' }, { clientId: '10&x=1', clientSecret: 'metaAsecretValue0001' }, { clientId: '1000000001', clientSecret: 'short' }]) {
+    await rejects(engine().connectStart({ platform: 'facebook', redirectUri: redirect('facebook'), app }), 'invalid');
+  }
+  assert.equal((await engine().publish({ channel: xch, post: { text: 'hi' }, app: null })).code, 'invalid');
+  assert.equal(requests.length, 0);
+});
+
+test('per-call app: diagnostics lose the secret (also encoded, also past 2000 characters); ids and status do not', async () => {
+  // An id that happens to equal the secret is returned as it is.
+  route(/POST https:\/\/api\.(twitter|x)\.com\/2\/tweets/, () => json({ data: { id: APP_A.clientSecret, text: 'x' } }));
+  const pub = await engine().publish({ channel: xch, post: { text: 'hi' }, app: APP_A });
+  assert.equal(pub.status, 'published');
+  assert.equal(pub.externalId, APP_A.clientSecret);
+  assert.ok(pub.url.endsWith(`/status/${APP_A.clientSecret}`), pub.url);
+
+  const LI = { clientId: 'liClient01', clientSecret: 'liSecret==value12' };
+  const e = engine();
+  const start = await e.connectStart({ platform: 'linkedin', redirectUri: redirect('linkedin'), app: LI });
+  route(/POST https:\/\/www\.linkedin\.com\/oauth\/v2\/accessToken/, () => json({ error: 'invalid_client', error_description: `${'x'.repeat(1985)} ${encodeURIComponent(LI.clientSecret)} ${LI.clientSecret}` }, 401));
+  await assert.rejects(e.connectStep({ platform: 'linkedin', redirectUri: redirect('linkedin'), context: start.context, answer: { code: 'c', state: query(start.step.url).state } }), (err) => {
+    for (const part of [LI.clientSecret, encodeURIComponent(LI.clientSecret), LI.clientSecret.slice(0, 8)]) assert.ok(!err.message.includes(part), part);
+    return true;
+  });
+  // A token that carries the secret is refused, not returned.
+  reset();
+  route(/POST https:\/\/www\.linkedin\.com\/oauth\/v2\/accessToken/, () => json({ access_token: `t-${LI.clientSecret}`, expires_in: 3600 }));
+  route(/GET https:\/\/api\.linkedin\.com\/v2\/(userinfo|me)/, () => json({ sub: 's', name: 'n', vanityName: 'v' }));
+  await rejects(e.refreshToken({ channel: { ...li, tokens: { accessToken: 'old', refreshToken: 'rt' } }, app: LI }), 'platform');
+});
+
+test('per-call app: a pending blob follows the client id, so a rotated secret can continue it', async () => {
+  const page = { platform: 'facebook', externalId: '1234567', tokens: { accessToken: 'page' } };
+  route(/POST https:\/\/graph\.facebook\.com\/v[\d.]+\/1234567\/video_reels/, (r) => (form(r.body).upload_phase === 'start' ? json({ video_id: '7654321', upload_url: 'https://rupload.facebook.com/video-upload/v25.0/7654321' }) : json({ success: true })));
+  route(/POST https:\/\/rupload\.facebook\.com\//, () => json({ success: true }));
+  let reads = 0;
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/7654321\?/, () => (++reads === 1
+    ? json({ status: { video_status: 'processing', publishing_phase: { status: 'not_started' } }, published: false })
+    : json({ status: { video_status: 'ready', processing_phase: { status: 'complete' }, publishing_phase: { status: 'complete' } }, published: true })));
+  const r = await engine().publish({ channel: page, post: { text: 'reel', media: [{ url: 'https://cdn.example.com/v.mp4', type: 'video' }] }, app: META_A });
+  assert.equal(r.status, 'pending');
+  const rotated = { clientId: META_A.clientId, clientSecret: 'metaArotatedSecret01' };
+  assert.equal((await engine().continuePublish({ channel: page, pending: r.pending, app: rotated })).status, 'published');
 });

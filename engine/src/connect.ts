@@ -4,7 +4,7 @@
 // sealed into `context` instead of being stored.
 import { errText } from '../../src/platforms/publish';
 import { appOf, appScope, withEnv } from './appkeys';
-import { EngineError, scrubber } from './errors';
+import { EngineError, clean as cleanResult, cut } from './errors';
 import { blueskyService, platformOf, providerFor, publicHost } from './platforms';
 import { expiry } from './publish';
 import { seal, unseal } from './seal';
@@ -91,10 +91,13 @@ export async function connectStart(env: Env, platformIn: unknown, redirectUri: s
   const p = providerFor(platform, env as any, keys);
   if (platform === 'bluesky') return next(env, platform, redirectUri, blueskyForm(), { phase: 'bluesky' });
   if (platform === 'mastodon') return next(env, platform, redirectUri, instanceForm(), { phase: 'instance' });
-  const { url, codeVerifier, state } = await withEnv(keys, () => withRedirectBase(base, () => p.generateAuthUrl())).catch((err) => {
-    throw new EngineError('platform', `${platform} did not start the login: ${errText(err)}`);
+  // Inside the app's scope throughout, so an error message has its secret cut out before it is shortened.
+  return withEnv(keys, async () => {
+    const { url, codeVerifier, state } = await withRedirectBase(base, () => p.generateAuthUrl()).catch((err) => {
+      throw new EngineError('platform', `${platform} did not start the login: ${errText(err)}`);
+    });
+    return next(env, platform, redirectUri, { kind: 'redirect', url }, { phase: 'oauth', state, codeVerifier, ...(app ? { app } : {}) });
   });
-  return next(env, platform, redirectUri, { kind: 'redirect', url }, { phase: 'oauth', state, codeVerifier, ...(app ? { app } : {}) });
 }
 
 /**
@@ -109,11 +112,11 @@ export async function connectStep(env: Env, platformIn: unknown, redirectUri: st
   if (given && !sameApp(given, ctx.app)) throw new EngineError('invalid', 'this connect was started with another app credential (or none); start again');
   const keys = appScope(platform, ctx.app);
   // The sealed app's secret is cut out of anything this step returns or throws, even when the request did not carry it.
-  const scrub = scrubber(ctx.app?.clientSecret);
+  const secret = ctx.app?.clientSecret || '';
   try {
-    return scrub(await withEnv(keys, () => stepWith(env, platform, redirectUri, base, providerFor(platform, env as any, keys), ctx, answerIn)));
+    return cleanResult(await withEnv(keys, () => stepWith(env, platform, redirectUri, base, providerFor(platform, env as any, keys), ctx, answerIn)), secret);
   } catch (err: any) {
-    if (err instanceof Error) err.message = scrub(err.message);
+    if (err instanceof Error) err.message = cut(err.message, secret);
     throw err;
   }
 }

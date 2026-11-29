@@ -5,7 +5,7 @@
 // multi-step call needs is sealed and handed back to the caller.
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import { appScope, withEnv } from './appkeys';
-import { log, scrubber } from './errors';
+import { clean, cut, log } from './errors';
 import { EngineError } from './errors';
 import { requireSecret } from './seal';
 import { ENGINE_PLATFORMS, accountOf, platformOf, providerFor } from './platforms';
@@ -17,21 +17,27 @@ import type * as T from './types';
 
 export type * from './types';
 
-/** Runs one call with a single log line of method, platform and outcome. */
+/**
+ * Runs one call, inside its app's scope (if it passed `app`), with a single
+ * log line of method, platform and outcome. The app's secret is cut out of the
+ * call's diagnostics (`error`, `warning`, a step's `error`, a thrown message);
+ * ids, URLs and sealed blobs are never rewritten. A token that contains the
+ * secret is refused rather than returned.
+ */
 async function call<R>(method: string, platform: unknown, fn: () => Promise<R>, outcome: (r: R) => string = () => 'ok', app?: unknown): Promise<R> {
   const p = typeof platform === 'string' && (ENGINE_PLATFORMS as string[]).includes(platform) ? platform : 'unknown';
-  const scrub = scrubber((app as any)?.clientSecret);
+  const secret = app && typeof app === 'object' && typeof (app as any).clientSecret === 'string' ? (app as any).clientSecret as string : '';
   try {
-    const r = scrub(await fn());
+    const r = clean(await fn(), secret);
     log(method, p, outcome(r));
     return r;
   } catch (err: any) {
     log(method, p, err instanceof EngineError ? `error:${err.code}` : 'error');
     if (err instanceof EngineError) {
-      err.message = scrub(err.message);
+      err.message = cut(err.message, secret);
       throw err;
     }
-    throw new EngineError('platform', scrub(err?.message || String(err)));
+    throw new EngineError('platform', cut(err?.message || String(err), secret));
   }
 }
 
@@ -75,10 +81,10 @@ export class Engine extends WorkerEntrypoint<Env> implements T.Engine {
     return call('continuePublish', r?.channel?.platform, () => continuePublish(this.env, req(r).channel, r.pending, keysOf(r.channel?.platform, r.app)), (v) => v.status, r?.app);
   }
 
-  checkStatus(r: { channel: T.ChannelRef; externalId?: string; text?: string; since?: number; app?: T.AppCredentials }): Promise<T.StatusResult> {
+  checkStatus(r: { channel: T.ChannelRef; externalId?: string; text?: string; since?: number; post?: T.EnginePost; app?: T.AppCredentials }): Promise<T.StatusResult> {
     return call('checkStatus', r?.channel?.platform, async () => {
       const keys = keysOf(req(r).channel?.platform, r.app);
-      return withEnv(keys, () => checkStatus(this.env, r.channel, r.externalId, r.text, r.since));
+      return withEnv(keys, () => checkStatus(this.env, r.channel, r.externalId, r.text, r.since, r.post));
     }, (v) => v.status, r?.app);
   }
 

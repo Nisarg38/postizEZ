@@ -169,13 +169,15 @@ export async function refreshToken(env: Env, channel: ChannelRef, keys?: Keys): 
   const a = accountOf(channel);
   const p = providerFor(channel.platform, env as any, keys);
   if (!channel.tokens.refreshToken) throw new EngineError('reconnect', `this ${a.platform} channel has no refresh token; reconnect it`);
-  let fresh;
-  try {
-    fresh = await withEnv(keys, () => p.refreshToken(channel.tokens.refreshToken!));
-  } catch (err) {
-    if (err instanceof RefreshToken || err instanceof Disconnect) throw new EngineError('reconnect', `${a.platform} refused the refresh; reconnect the channel`);
-    throw new EngineError('platform', `${a.platform} refresh failed: ${errText(err)}`);
-  }
+  // Inside the app's scope throughout, so an error message has its secret cut out before it is shortened.
+  const fresh = await withEnv(keys, async () => {
+    try {
+      return await p.refreshToken(channel.tokens.refreshToken!);
+    } catch (err) {
+      if (err instanceof RefreshToken || err instanceof Disconnect) throw new EngineError('reconnect', `${a.platform} refused the refresh; reconnect the channel`);
+      throw new EngineError('platform', `${a.platform} refresh failed: ${errText(err)}`);
+    }
+  });
   if (!fresh?.accessToken) throw new EngineError('reconnect', `${a.platform} tokens cannot be refreshed; reconnect the channel`);
   return {
     ...channel.tokens,

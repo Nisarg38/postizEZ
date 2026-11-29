@@ -16,7 +16,7 @@
 // that passes `app` is refused with not_configured; nothing falls back.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { appKeys } from '../../src/platforms';
-import { EngineError } from './errors';
+import { EngineError, useSecrets } from './errors';
 import type { AppCredentials, Platform } from './types';
 
 type Scope = Readonly<Record<string, string>>;
@@ -43,14 +43,30 @@ try {
   isolated = false;
 }
 
+// Every message the engine builds during a call (redact) cuts out that call's app secrets first.
+useSecrets(() => {
+  const s = scope.getStore();
+  return s ? Object.keys(s).filter((k) => k.endsWith('_SECRET')).map((k) => s[k]) : [];
+});
+
 /** Whether per-call app credentials can be isolated in this runtime. */
 export const perCallAppsAvailable = () => isolated;
 
 /** The current call's value for an app-key variable, if it was given one. */
 export const scoped = (name: string): string | undefined => scope.getStore()?.[name];
 
-// Printable ASCII, no spaces: no header or URL injection, and nothing to echo.
-const KEY = /^[\x21-\x7e]{1,512}$/;
+/**
+ * What each platform's keys look like. Postiz puts Meta's and LinkedIn's
+ * client id (and Meta's secret) into URLs unencoded, so those are limited to
+ * characters that cannot change a URL. LinkedIn's secret goes in a
+ * form-encoded body, where any printable character is safe.
+ */
+const SHAPE: Record<string, { id: RegExp; secret: RegExp }> = {
+  x: { id: /^[A-Za-z0-9_-]{8,128}$/, secret: /^[A-Za-z0-9_-]{16,256}$/ },
+  linkedin: { id: /^[A-Za-z0-9_-]{4,128}$/, secret: /^[\x21-\x7e]{8,256}$/ },
+  facebook: { id: /^\d{4,32}$/, secret: /^[A-Za-z0-9]{16,128}$/ },
+  instagram: { id: /^\d{4,32}$/, secret: /^[A-Za-z0-9]{16,128}$/ },
+};
 
 /**
  * The environment overrides for a call's `app`, or undefined when it has none.
@@ -58,12 +74,14 @@ const KEY = /^[\x21-\x7e]{1,512}$/;
  * or for a platform that uses no app keys.
  */
 export function appScope(platform: Platform, app: unknown): Scope | undefined {
-  if (app === undefined || app === null) return undefined;
+  // Only a missing field means "the engine's keys"; null or anything else must be a valid credential.
+  if (app === undefined) return undefined;
   const names = appKeys[platform];
-  if (!names?.length) throw new EngineError('invalid', `${platform} uses no app keys; leave app out`);
-  const a = app as Partial<AppCredentials>;
-  if (typeof app !== 'object' || typeof a.clientId !== 'string' || typeof a.clientSecret !== 'string' || !KEY.test(a.clientId) || !KEY.test(a.clientSecret)) {
-    throw new EngineError('invalid', 'app needs clientId and clientSecret: non-empty strings of printable characters without spaces');
+  const shape = SHAPE[platform];
+  if (!names?.length || !shape) throw new EngineError('invalid', `${platform} uses no app keys; leave app out`);
+  const a = (app && typeof app === 'object' ? app : {}) as Partial<AppCredentials>;
+  if (typeof a.clientId !== 'string' || typeof a.clientSecret !== 'string' || !shape.id.test(a.clientId) || !shape.secret.test(a.clientSecret)) {
+    throw new EngineError('invalid', `app needs a ${platform} clientId and clientSecret in the platform's format (see docs/engine.md)`);
   }
   if (!isolated) throw new EngineError('not_configured', 'per-call app credentials are not available in this runtime');
   return Object.freeze({ [names[0]]: a.clientId, [names[1]]: a.clientSecret });
