@@ -12,6 +12,7 @@ import { XProvider } from '@gitroom/nestjs-libraries/integrations/social/x.provi
 import { RedditProvider } from '@gitroom/nestjs-libraries/integrations/social/reddit.provider';
 import type { SocialProvider } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
 import type { Media } from '../storage';
+import { checkTags, fetchHook } from './meta-extras';
 export type {
   SocialProvider,
   PostDetails,
@@ -35,8 +36,8 @@ export const SOURCE_URL = 'https://github.com/Nisarg38/postizEZ';
 // User-Agent; Postiz relies on Node's default one. Add ours when none is set.
 const USER_AGENT = `web:postizEZ:${pkg.version} (self-hosted; +${SOURCE_URL})`;
 const baseFetch = globalThis.fetch;
-globalThis.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
-  const req = new Request(input, init);
+globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+  const req = await fetchHook(new Request(input, init)); // our Meta extras (meta-extras.ts)
   if (!req.headers.has('user-agent')) {
     const headers = new Headers(req.headers);
     headers.set('user-agent', USER_AGENT);
@@ -110,6 +111,7 @@ export async function validatePost(platform: string, d: Draft): Promise<string[]
   const media = (m?: Media[]) => (m || []).map((x) => ({ path: x.url, alt: x.alt, thumbnail: x.thumbnail }));
   const valid = await p.checkValidity([media(d.media), ...(d.thread || []).map((t) => media(t.media))], d.settings || {}, []);
   if (valid !== true) problems.push(valid);
+  problems.push(...checkTags(platform, d.settings));
   const max = p.maxLength([], d.settings);
   for (const [i, text] of [d.text, ...(d.thread || []).map((t) => t.text)].entries()) {
     const n = length(platform, text);

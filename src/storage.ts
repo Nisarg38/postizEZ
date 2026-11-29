@@ -44,6 +44,8 @@ export type Post = {
   error?: string;
   /** Set when the published post was deleted from the platform */
   deletedAt?: string;
+  /** Set when the published post's text was edited on the platform */
+  editedAt?: string;
 };
 
 export type Account = {

@@ -17,6 +17,7 @@ The MCP tools, the CLI and the HTTP API share one operation table, `src/operatio
 | `upload_media` | `uploadMedia` | `upload <file>` | scheduler | Store an image or video (jpg, png, gif, webp, mp4, mov, webm; up to 50 MB) and return a public URL |
 | `post_now` | `postNow` | `now …` | publisher | Publish immediately and return the live URL |
 | `delete_published` | `deletePublished` | `delete <id>` | publisher | Remove a live post (Facebook, X, Reddit; not Instagram) |
+| `edit_published` | `editPublished` | | publisher | Change the text of a live Facebook post or reel (Instagram's API can't edit) |
 | `connect_account` | `connectLink` | `connect <platform>` | admin | One-time link (30 min) for the owner to connect or reconnect an account |
 | `disconnect_account` | `disconnectAccount` | `disconnect <account id>` | admin | Remove an account and its stored tokens |
 | `create_client_token` | `createClient` | `token create …` | admin | Issue a client token (shown once). It can't have more accounts or a later expiry than yours |
@@ -47,14 +48,14 @@ Post statuses: `queue` → `pending` (the platform is still processing it) → `
 
 | Platform | Example |
 |---|---|
-| Facebook | `{"post_type": "post"}` (default), or `"story"`. Optional: `"title"` for a video, `"url"` for a link preview card on a text post |
-| Instagram | `{"post_type": "post"}` (default), or `"story"`. A single video posts as a Reel. Optional: `"collaborators": [{"label": "username"}]` (up to 3), and for a single video `"is_trial_reel": true` with `"graduation_strategy": "MANUAL"` or `"SS_PERFORMANCE"` (shown to non-followers first) |
+| Facebook | `{"post_type": "post"}` (default), or `"story"`. Optional: `"title"` for a video, `"url"` for a link preview card on a text post, `"place"` (the id of a Facebook Page with a location). A single video posts as a **Reel** with `media[0].thumbnail` as its cover; `"as_reel": false` posts it as a plain Page video |
+| Instagram | `{"post_type": "post"}` (default), or `"story"`. A single video posts as a Reel. Optional: `"collaborators": [{"label": "username"}]` (up to 3), and for a single video `"is_trial_reel": true` with `"graduation_strategy": "MANUAL"` or `"SS_PERFORMANCE"` (shown to non-followers first), `"location_id"` (the id of a Facebook Page with a location), `"user_tags": [{"username": "…", "x": 0.5, "y": 0.5}]` (x and y from 0 to 1, images only; reels take usernames) |
 | X | `{"who_can_reply_post": "everyone"}` (default), or `following`, `mentionedUsers`, `subscribers`, `verified` |
 | Reddit (required) | `{"subreddit": [{"value": {"subreddit": "test", "title": "Hello", "type": "self", "is_flair_required": false}}]}` |
 
 ## What the platforms' APIs can't do
 
-Business Suite features that Meta's own APIs don't offer, so no scheduler can: sharing a reel to the story, adding licensed music, editing an Instagram caption after posting, and deleting an Instagram post. Video posts carry no Meta closed captions or Meta AI translation; burn captions into the video.
+Business Suite features that Meta's own APIs don't offer, so no scheduler can: sharing a reel to the story, adding licensed music, editing an Instagram caption after posting, and deleting an Instagram post. Facebook Reels allow 3 to 90 seconds and 30 API posts a day per Page. Video posts carry no Meta closed captions or Meta AI translation; burn captions into the video.
 
 ## Limits
 

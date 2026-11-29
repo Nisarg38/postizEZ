@@ -7,6 +7,7 @@ import {
 } from './auth';
 import { PLATFORMS, appKeys, configured, validatePost, withDefaults } from './platforms';
 import { deletePublished } from './platforms/delete';
+import { editPublished } from './platforms/meta-extras';
 import { publishOne, refreshAccount } from './scheduler';
 import {
   type Account, type Found, type Media, type Post, type PostStatus, STATUSES,
@@ -57,7 +58,7 @@ const postInput: Schema = {
   settings: {
     type: 'object',
     description:
-      'Platform options, passed to Postiz unchanged. reddit (required): {subreddit:[{value:{subreddit,title,type:"self"|"link"|"media",is_flair_required:false}}]}; facebook: {post_type:"post"|"story", title (video title), url (link preview card, text posts)}; instagram: {post_type:"post"|"story"} (default "post"), collaborators:[{label:"username"}] (up to 3), is_trial_reel:true + graduation_strategy:"MANUAL"|"SS_PERFORMANCE" (single video only); x: {who_can_reply_post:"everyone"|"following"|"mentionedUsers"|"subscribers"|"verified"} (default "everyone")',
+      'Platform options, passed to Postiz unchanged. reddit (required): {subreddit:[{value:{subreddit,title,type:"self"|"link"|"media",is_flair_required:false}}]}; facebook: {post_type:"post"|"story", title (video title), url (link preview card, text posts), place:"<Page id of a place>", as_reel:false (a single video normally posts as a Reel with media[0].thumbnail as cover)}; instagram: {post_type:"post"|"story"} (default "post"), collaborators:[{label:"username"}] (up to 3), is_trial_reel:true + graduation_strategy:"MANUAL"|"SS_PERFORMANCE" (single video only), location_id:"<Page id of a place>", user_tags:[{username, x?, y?}] (x,y 0-1 on images); x: {who_can_reply_post:"everyone"|"following"|"mentionedUsers"|"subscribers"|"verified"} (default "everyone")',
   },
   idempotencyKey: {
     type: 'string',
@@ -309,6 +310,26 @@ export const OPERATIONS: Record<string, Operation> = {
       if (account.expiresAt && Date.parse(account.expiresAt) < Date.now() + 60_000) account = (await refreshAccount(ctx.bucket, account)) || account;
       await deletePublished(account, post.result.postId, ctx.env);
       post.deletedAt = now();
+      await putJSON(ctx.bucket, found.key, post);
+      return post;
+    },
+  },
+
+  editPublished: {
+    perm: 'publish', tool: 'edit_published',
+    description: "Change the text of a published Facebook post or reel. Instagram's API doesn't allow editing.",
+    input: { ...idInput, text: { type: 'string', description: 'The new text' } }, required: ['id', 'text'],
+    async run(ctx, args: { id: string; text: string }) {
+      if (typeof args.text !== 'string' || !args.text.trim()) throw new HttpError(400, 'text is required');
+      const found = await visiblePost(ctx, args.id);
+      const post = found.value;
+      if (post.status !== 'done' || !post.result?.postId || post.deletedAt) throw new HttpError(409, `post ${args.id} is not live`);
+      const account = (await getJSON<Account>(ctx.bucket, `accounts/${post.account}.json`))?.value;
+      if (!account) throw new HttpError(404, `account "${post.account}" is not connected`);
+      if (account.platform !== 'facebook') throw new HttpError(409, account.platform === 'instagram' ? "Instagram's API doesn't allow editing a published post" : `editing is not supported for ${account.platform}`);
+      await editPublished(account, post.result.postId, args.text);
+      post.text = args.text;
+      post.editedAt = now();
       await putJSON(ctx.bucket, found.key, post);
       return post;
     },

@@ -28,6 +28,7 @@ src/
     index.ts              the only file that imports Postiz: provider registry
     connect.ts            OAuth connect flow (Postiz's auth code) and one-time links
     delete.ts             deleting live posts (Postiz has no delete)
+    meta-extras.ts        Meta features Postiz lacks: tags, Facebook Reels, editing (see below)
 upstream/                 everything that comes from Postiz
   postiz.lock.json        pinned release (tag + SHA) and provider list
   sync.mjs                copies the pinned files into vendor/, byte for byte
@@ -81,6 +82,23 @@ Edits (`update_post`, `cancel_post`, `retry_post`) take the same conditional-wri
 
 - The `upstream` GitHub Action checks daily for a new Postiz release. When one appears, it re-vendors, typechecks and builds, then opens a PR titled `postiz → vX.Y.Z (sha)`.
 - Only `src/platforms/index.ts` imports Postiz. Everything else uses its `SocialProvider` interface, so most releases need no code change.
+
+## Beyond Postiz: `meta-extras.ts`
+
+A few things Meta's API can do that Postiz's providers don't yet. They live in one file that
+calls only Meta's public Graph API, never Postiz's internals, so a Postiz update can't break them.
+When Postiz adds one upstream, delete its section and the line that calls it.
+
+| Feature | How it works | Delete when Postiz… |
+|---|---|---|
+| Instagram `location_id`, `user_tags`; Facebook `place` | While one of our posts publishes, `fetchHook` (called by the global `fetch` wrapper in `platforms/index.ts`) adds the post's tag settings to the container or feed request Postiz's code sends | sends these settings itself |
+| Facebook Reels | A single Facebook video goes through `/video_reels` (start, upload by URL, custom cover from `media[0].thumbnail`, finish) instead of Postiz's `/videos`. If Meta refuses before the finish step, nothing is live, so it falls back to Postiz's path and notes it on the post. `settings.as_reel: false` opts out | publishes Facebook videos as Reels |
+| `edit_published` | Facebook only: `POST /{post-id}` with `message` (feed posts) or `description` (videos, reels). Instagram's API cannot edit | can edit published posts |
+
+The scheduler calls `isFacebookReel` / `publishFacebookReel` / `facebookReelStatus` and wraps
+Postiz's publish in `whilePublishing`; `validatePost` calls `checkTags`. Tested live on
+2026-11-29 without publishing: a draft Reel with its cover, an edit of an unpublished Page post,
+and an Instagram container with a people tag.
 
 **Adding a platform**, for example Bluesky:
 
