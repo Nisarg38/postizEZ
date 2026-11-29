@@ -11,7 +11,7 @@ import type { ChannelTokens, ConnectedAccount, ConnectResult, ConnectStep, Platf
 
 /** A connect has this long between steps. */
 const CONNECT_TTL_MS = 30 * 60_000;
-const MAX_PAGES = 200;
+const MAX_PAGES = 100;
 
 type Client = { client_id: string; client_secret: string; instanceUrl: string };
 type PageOption = { id: string; pageId?: string; label: string; picture?: string };
@@ -26,25 +26,17 @@ delete process.env.X_URL;
 
 /**
  * Postiz builds redirect URLs from process.env.FRONTEND_URL, which is global
- * to the isolate. Calls that need the same base run together; a call with a
- * different base waits until they finish, so one caller's redirect can never
- * leak into another's login.
+ * to the isolate. Each provider reads it synchronously when the call starts
+ * (building the authorize URL, or the token request's body), before its first
+ * await, so setting it in the same synchronous turn hands each call its own
+ * base even when calls for different callers interleave. No lock: a promise
+ * resolved from another request's context hangs in workerd.
+ * test/engine.test.mjs runs interleaved connects with different bases to keep
+ * this true across Postiz updates.
  */
-let holder: { base: string; n: number } | null = null;
-const waiting: (() => void)[] = [];
-async function withRedirectBase<T>(base: string, fn: () => Promise<T>): Promise<T> {
-  while (holder && holder.base !== base) await new Promise<void>((r) => waiting.push(r));
-  holder ??= { base, n: 0 };
-  holder.n++;
+function withRedirectBase<T>(base: string, fn: () => Promise<T>): Promise<T> {
   process.env.FRONTEND_URL = base;
-  try {
-    return await fn();
-  } finally {
-    if (--holder.n === 0) {
-      holder = null;
-      waiting.splice(0).forEach((r) => r());
-    }
-  }
+  return fn();
 }
 
 /** `<base>/integrations/social/<platform>`, https (http only on localhost), no query. Returns <base>. */
@@ -153,9 +145,12 @@ export async function connectStep(env: Env, platformIn: unknown, redirectUri: st
           throw new EngineError('platform', `${platform} did not list your pages: ${errText(err)}`);
         });
         if (!pages.length) throw new EngineError('platform', platform === 'instagram' ? 'No Instagram professional account is linked to a Facebook Page you manage.' : 'No Facebook Page found for this login.');
-        const options: PageOption[] = pages.slice(0, MAX_PAGES).map((pg) =>
-          clean({ id: String(pg.id), pageId: pg.pageId ? String(pg.pageId) : undefined, label: String(pg.name || pg.username || pg.id).slice(0, 200), picture: pg.picture?.data?.url })
+        let options: PageOption[] = pages.slice(0, MAX_PAGES).map((pg) =>
+          clean({ id: String(pg.id), pageId: pg.pageId ? String(pg.pageId) : undefined, label: String(pg.name || pg.username || pg.id).slice(0, 100), picture: typeof pg.picture?.data?.url === 'string' && pg.picture.data.url.length <= 1000 ? pg.picture.data.url : undefined })
         );
+        // Keep the sealed context small: drop pictures, then options, until it fits.
+        if (JSON.stringify(options).length > 30_000) options = options.map(({ picture: _, ...o }) => o);
+        while (JSON.stringify(options).length > 30_000) options = options.slice(0, Math.floor(options.length * 0.8));
         return next(
           env, platform, redirectUri,
           { kind: 'choose', title: platform === 'instagram' ? 'Choose the Instagram account to post as' : 'Choose the Facebook Page to post as', options: options.map(({ pageId: _, ...o }) => o) },
@@ -185,7 +180,8 @@ export async function connectStep(env: Env, platformIn: unknown, redirectUri: st
       const info = await p.fetchPageInformation!(ctx.token, { ...page, page: page.id } as any).catch((err: any) => {
         throw new EngineError('platform', `${platform} did not return that page: ${errText(err)}`);
       });
-      if (!info?.access_token) throw new EngineError('platform', `${platform} gave no token for that page; you may need a full role on it`);
+      // Instagram's token is Postiz's "<page token>___<user token>"; both parts must be there.
+      if (!info?.access_token || String(info.access_token).split('___').some((t) => !t || t === 'undefined')) throw new EngineError('platform', `${platform} gave no token for that page; you may need a full role on it`);
       // Page tokens from a long-lived user token don't expire.
       return done({ accessToken: info.access_token }, clean({ externalId: String(info.id), name: info.name, username: info.username, picture: info.picture }));
     }

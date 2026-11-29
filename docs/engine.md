@@ -16,7 +16,7 @@ It is not the self-host edition. It has no queue, cron, dashboard, MCP server or
 
 - **Stateless.** `engine/wrangler.jsonc` has no R2, KV, D1, Durable Object or Queue bindings, and no cron (`test/engine.test.mjs` fails if one is added). Channel tokens and media URLs arrive with each call. State that has to last between calls (a connect in progress, a publish the platform is still processing) is **sealed** and handed back to the caller.
 - **Not public.** `workers_dev: false`, `preview_urls: false`, no routes, and `fetch()` answers 404 to everything. Only a Worker with a service binding to the `Engine` entrypoint can call it.
-- **No retries, no re-posts.** Each call makes one attempt. The result says what is safe to do next (see [Publish results](#publish-results)). Postiz's own request helper still retries a request inside a single call when the platform answers 429 or 500, exactly as it does in Postiz and the self-host edition.
+- **No retries, no re-posts.** Each call makes one attempt. The result says what is safe to do next (see [Publish results](#publish-results)). Postiz's request helper retries a request when the platform answers 429 or 500; in the engine, once a publishing request has had a 5xx or no answer, no further publishing request is sent in that call (the result is `unclear`), so that retry can never post twice. A 429 retry still happens: the platform refused the first one.
 - **Quiet logs.** One line per call: `engine <method> <platform> <outcome>`. No tokens, post text or account ids. Vendored code's own `console` output is silenced in the engine.
 
 ### Sealed state
@@ -26,11 +26,13 @@ It is not the self-host edition. It has no queue, cron, dashboard, MCP server or
 | Blob | Bound to | Valid for |
 |---|---|---|
 | connect `context` | platform and `redirectUri` | 30 minutes |
-| `pending` | platform and channel `externalId` | 7 days |
+| `pending` | platform, channel `externalId` and its server (Mastodon instance, Bluesky service) | 7 days |
 
 The caller cannot read, forge or alter them, extend their expiry, or use one with another channel, platform, redirect or purpose; any of those fails with `EngineError` code `expired`. Rotating `ENGINE_SECRET` invalidates every outstanding blob (connects in progress restart; pending publishes are then `unclear`, so check them with `checkStatus`).
 
-They are not single-use (the engine stores nothing to remember them). Replaying a connect step is harmless: OAuth codes are single-use at the platform. **Treat a `continuePublish` like a `publish`**: if its answer is lost, the post is `unclear`, not retryable.
+They are not single-use (the engine stores nothing to remember them). Replaying a connect step is harmless: OAuth codes are single-use at the platform.
+
+**A `pending` blob is single-use by contract, and the caller must enforce it.** `continuePublish` may create the post. Before calling it, record durably that this blob is being continued. Always store the newest blob it returns, and never call it twice with the same blob, even concurrently. If an answer is lost, the post is `unclear`: reconcile it with `checkStatus`, never by replaying the old blob. Postiz's own guards (Bluesky's and Facebook stories' arm → confirm → create handshake, Mastodon's Idempotency-Key, which Mastodon honours for about an hour) protect only a caller that always moves forward with the newest blob.
 
 ## API
 
@@ -41,7 +43,7 @@ The types are in [`engine/src/types.ts`](../engine/src/types.ts); copy them into
 | `validate({ platform, post })` | Checks a post against Postiz's rules for that platform: length (X counts links as 23), media count and types, settings. Offline. |
 | `publish({ channel, post })` | One publish attempt. Returns a `PublishResult`. |
 | `continuePublish({ channel, pending })` | Carries on a `pending` publish. Returns a `PublishResult`. |
-| `checkStatus({ channel, externalId?, text?, since? })` | After an `unclear` result: is the post live? By `externalId`, or by matching `text` among the channel's posts since `since` (at most 7 days back). Read-only. |
+| `checkStatus({ channel, externalId?, text?, since? })` | After an `unclear` result: is the post live? By `externalId`, or by matching `text` (links ignored) among the channel's latest posts since `since` (at most 7 days back). By text, `live` means exactly one match. Several matches, or a page of results that does not reach back to `since`, give `unknown`. Read-only. |
 | `refreshToken({ channel })` | The platform's token refresh. Returns the new `ChannelTokens`. |
 | `connectStart({ platform, redirectUri })` | First step of connecting a channel. |
 | `connectStep({ platform, redirectUri, context, answer })` | The next step, given the answer to the previous one. |
@@ -54,7 +56,7 @@ A **channel** is `{ platform, externalId, tokens }`, exactly as `connectStep` re
 | X | `accessToken` is `token:secret` (OAuth 1.0a); no refresh | X user id |
 | LinkedIn | access and refresh token, `expiresAt` | LinkedIn member id |
 | Facebook | the Page token (does not expire) | Page id |
-| Instagram | the Page token (does not expire) | Instagram account id |
+| Instagram | Postiz's `<page token>___<user token>` pair (does not expire) | Instagram account id |
 | Mastodon | access token; `extra.instance` is the server, e.g. `https://mastodon.social` | `<id>@<server>` |
 | Bluesky | `extra.service`, `extra.identifier`, `extra.appPassword` (Postiz signs in with the app password on every post) | the account's DID |
 
@@ -65,12 +67,27 @@ The Bluesky app password is a credential: store it encrypted, like the tokens.
 | `status` | Meaning | What the caller may do |
 |---|---|---|
 | `published` | Live. `externalId`, `url`; `warning` if a follow-up step failed (e.g. a cover image) | Store it |
-| `pending` | Accepted, still processing (usually video) | `continuePublish` after `retryAfterMs` |
-| `retry` | `rate_limit`, or `network` before anything was sent | Try again later |
+| `pending` | Accepted, still processing (usually video), or part is live and the rest must wait (rate limit) | `continuePublish` after `retryAfterMs`, once, with this blob |
+| `retry` | `rate_limit`, or `network` before anything publishing was sent; nothing is live | `publish` again later |
 | `failed` | Not published. `code`: `refresh_token` (refresh, then publish again), `disconnected` (reconnect), `bad_body` (the platform refused the post), `invalid` (bad request or engine config; nothing sent) | Fix, refresh or reconnect |
 | `unclear` | May be live: a write got a 5xx or no answer, or the provider said it may already have published | Never re-post blindly; `checkStatus` |
 
-How Postiz's errors map: `RefreshToken` → `failed/refresh_token` (Postiz throws it only before anything is posted); `Disconnect` → `failed/disconnected`; `PublishedWithError` → `published` with `warning`; rate limits → `retry`; `BadBody` → `failed/bad_body`, unless a write in the same call got a 5xx or no answer, which makes it `unclear`. The engine counts the requests each call makes to tell these apart. X's client library uses `node:https`, which that count cannot see, so X errors are judged by their HTTP status: 4xx is `failed`, anything else `unclear`.
+How Postiz's errors map, in this order:
+
+1. `PublishedWithError` → `published`, with a `warning`.
+2. A provider message saying the post "may have already been published" → `unclear`.
+3. A publishing request in the failing step went through, or got a 5xx or no answer → `unclear`.
+4. `RefreshToken` → `failed/refresh_token`. Postiz throws it only before anything is posted.
+5. `Disconnect` → `failed/disconnected`.
+6. A rate limit → `retry`.
+7. A network error before any publishing request → `retry/network`.
+8. `BadBody` → `failed/bad_body`.
+
+A failure after an earlier step already published part of the post (say, the first of two Facebook stories) is `unclear`, never `failed`. If that failure is a rate limit, the result is `pending` instead.
+
+To tell these cases apart, the engine counts each call's requests per provider step. A write counts as *publishing* unless it is clearly a login, a token exchange or a media upload, which stay invisible until a later create. Unknown writes count as publishing, which errs towards `unclear`. X's media uploads go through `node:https` and are not counted. They don't publish anything; X's creates go through `fetch` and are counted.
+
+X article drafts (`post_type: article`, `article_status: draft`) are refused as `failed/invalid`: they would not be published posts.
 
 ### Connecting
 
@@ -87,7 +104,11 @@ After a `redirect`, the platform sends the browser back to `redirectUri`; pass i
 
 `redirectUri` must be `https://<your app>/integrations/social/<platform>` (Postiz builds each platform's redirect from the part before `/integrations/social/`), with no query string, and must be registered in the platform app. `http://` is accepted only for `localhost`.
 
-Mastodon: the engine registers an app on the person's server during the first step; the server name must be a public host name (no IP addresses, ports or internal names).
+Mastodon: the engine registers an app on the person's server during the first step. The server name must be a public host name (no IP addresses, ports or internal names). Workers cannot reach private networks in any case.
+
+Requests that carry credentials (an `Authorization` header, or a token in the URL) follow redirects only within the same origin. A server cannot bounce a token to another host.
+
+Postiz reads the redirect base from `process.env.FRONTEND_URL`. The engine sets it in the same synchronous turn in which it calls the provider. Every provider reads it before its first `await`, so interleaved connects for different callers each get their own base. A test runs interleaved connects to keep this true across Postiz updates.
 
 ### Errors
 
@@ -119,7 +140,7 @@ Posts that cannot be read (deleted, no access) are left out of the result.
 
 The first version of this interface could not express everything the providers do. Each addition is marked `(added)` in `types.ts`:
 
-1. `PublishResult` gains `{ status: 'pending'; pending; retryAfterMs }`, and the engine gains `continuePublish`. Postiz's providers publish in two phases (upload, then create once the platform has processed the media); a video can take minutes, longer than one call should wait. Text and image posts still finish within the one `publish` call.
+1. `PublishResult` gains `{ status: 'pending'; pending; retryAfterMs }`, and the engine gains `continuePublish`. A `pending` blob must be continued at most once (see [Sealed state](#sealed-state)). Postiz's providers publish in two phases (upload, then create once the platform has processed the media); a video can take minutes, longer than one call should wait. Text and image posts still finish within the one `publish` call.
 2. `failed` gains an optional `code`, so the caller can tell "refresh the token and try again" from "reconnect" from "the post was refused".
 3. `published` gains an optional `warning` (Postiz's `PublishedWithError`).
 4. `StatusResult` `live` gains an optional `externalId`, for a post found by its text.

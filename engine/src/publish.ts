@@ -4,9 +4,10 @@ import { BadBody, Disconnect, PublishedWithError, RefreshToken, type PendingChec
 import { checkPendingOnce, errText, rateLimited, startPublish, transient, type PublishAccount, type PublishPost } from '../../src/platforms/publish';
 import { withDefaults } from '../../src/platforms';
 import { EngineError, redact } from './errors';
-import { accountOf, providerFor, tracked, type Sent } from './platforms';
+import { HeldBack, accountOf, diffSent, providerFor, tracked, type Sent } from './platforms';
 import { seal, unseal } from './seal';
 import type { ChannelRef, ChannelTokens, EnginePost, PublishResult } from './types';
+
 
 /** A pending publish can be continued for this long. */
 const PENDING_TTL_MS = 7 * 24 * 3600_000;
@@ -16,10 +17,15 @@ const CHECK_AFTER_MS = 30_000;
 const INLINE_STEPS = 6;
 const RATE_LIMIT_AFTER_MS = 10 * 60_000;
 
-type Pending = { pendingData: unknown };
+/** `wrote`: an earlier step already sent a publishing write that went through (e.g. the first of several Facebook stories). */
+type Pending = { pendingData: unknown; wrote?: boolean };
 
 export function postOf(platform: string, post: EnginePost): PublishPost {
   if (!post || typeof post !== 'object' || typeof post.text !== 'string') throw new EngineError('invalid', 'post needs text (a string)');
+  const st = (post.settings || {}) as Record<string, unknown>;
+  if (platform === 'x' && st.post_type === 'article' && st.article_status === 'draft') {
+    throw new EngineError('invalid', 'X article drafts are not published posts; the engine only publishes');
+  }
   const media = (post.media || []).map((m) => {
     if (!m || typeof m.url !== 'string' || !/^https:\/\//i.test(m.url)) throw new EngineError('invalid', 'every media item needs an https url');
     return { url: m.url, type: m.type, alt: m.alt, thumbnail: m.thumbnail };
@@ -32,47 +38,73 @@ export function postOf(platform: string, post: EnginePost): PublishPost {
   };
 }
 
-const binding = (ch: ChannelRef) => `${ch.platform}|${ch.externalId}`;
+/** A pending blob belongs to one channel on one server: it cannot be replayed against another. */
+const binding = (ch: ChannelRef) => `${ch.platform}|${ch.externalId}|${ch.tokens?.extra?.instance || ch.tokens?.extra?.service || ''}`;
 
 export async function publish(env: Env, channel: ChannelRef, post: EnginePost): Promise<PublishResult> {
   const a = accountOf(channel);
   const p = postOf(a.platform, post);
   providerFor(channel.platform, env as any);
   return tracked(async (sent) => {
+    let started;
     try {
-      const { res, note } = await startPublish(a, p);
-      return await settle(env, channel, a, res, note);
+      started = await startPublish(a, p);
     } catch (err) {
       return classify(a.platform, err, sent);
     }
+    return settle(env, channel, a, started.res, sent, { note: started.note });
   });
 }
 
 export async function continuePublish(env: Env, channel: ChannelRef, pending: string): Promise<PublishResult> {
   const a = accountOf(channel);
   providerFor(channel.platform, env as any);
-  const { pendingData } = await unseal<Pending>(env.ENGINE_SECRET, 'pending', binding(channel), pending);
-  return tracked(async (sent) => {
-    try {
-      return await settle(env, channel, a, { id: '', postId: '', releaseURL: '', status: 'pending', pendingData });
-    } catch (err) {
-      return classify(a.platform, err, sent);
-    }
-  });
+  const blob = await unseal<Pending>(env.ENGINE_SECRET, 'pending', binding(channel), pending);
+  return tracked((sent) =>
+    settle(env, channel, a, { id: '', postId: '', releaseURL: '', status: 'pending', pendingData: blob.pendingData }, sent, { continuing: true, wrote: !!blob.wrote })
+  );
 }
 
-/** Drive a pending response as far as it goes without waiting; seal what is left for the caller. */
-async function settle(env: Env, channel: ChannelRef, a: PublishAccount, res: PostResponse, note?: string): Promise<PublishResult> {
-  if (res.status !== 'pending') return published(res.postId, res.releaseURL, note);
+/**
+ * Drive a pending response as far as it goes without waiting, one provider
+ * step (status check, then finalize) at a time, and seal what is left for the
+ * caller. Each step is judged on what that step sent:
+ *   - a step that fails after a publishing write went through, or may have: unclear
+ *   - a refusal the caller could wait out (rate limit, network before any write): retry on a
+ *     fresh publish with nothing live; pending (continue later) once part is live or when continuing
+ *   - a failure after an earlier step published part of the post: unclear, never "post again"
+ */
+async function settle(
+  env: Env, channel: ChannelRef, a: PublishAccount, res: PostResponse, sent: Sent,
+  o: { note?: string; continuing?: boolean; wrote?: boolean }
+): Promise<PublishResult> {
+  if (res.status !== 'pending') return published(res.postId, res.releaseURL, o.note);
   let data = res.pendingData;
+  let wrote = !!o.wrote;
+  const later = async (retryAfterMs = CHECK_AFTER_MS): Promise<PublishResult> => ({
+    status: 'pending',
+    pending: await seal(env.ENGINE_SECRET, 'pending', binding(channel), { pendingData: data, ...(wrote ? { wrote } : {}) } satisfies Pending, PENDING_TTL_MS),
+    retryAfterMs,
+  });
   for (let i = 0; i < INLINE_STEPS; i++) {
-    const r: PendingCheckResponse = await checkPendingOnce(a, data);
-    if (r.status === 'completed') return published(r.postId, r.releaseURL, note);
+    const before = { ...sent };
+    let r: PendingCheckResponse;
+    try {
+      r = await checkPendingOnce(a, data);
+    } catch (err) {
+      const c = classify(a.platform, err, diffSent(sent, before));
+      // Nothing of this post is live yet on a fresh publish: the caller may publish again. Otherwise carry on later.
+      if (c.status === 'retry') return wrote || o.continuing ? later(c.retryAfterMs) : c;
+      if (wrote && c.status === 'failed') return { status: 'unclear', error: `part of this post is already live: ${c.error}` };
+      return c;
+    }
+    if (r.status === 'completed') return published(r.postId, r.releaseURL, o.note);
+    if (sent.okPublishWrites > before.okPublishWrites) wrote = true;
     const progressed = JSON.stringify(r.pendingData) !== JSON.stringify(data);
     data = r.pendingData;
     if (!progressed) break; // the platform is still processing: come back later
   }
-  return { status: 'pending', pending: await seal(env.ENGINE_SECRET, 'pending', binding(channel), { pendingData: data } satisfies Pending, PENDING_TTL_MS), retryAfterMs: CHECK_AFTER_MS };
+  return later();
 }
 
 const published = (postId: string, url: string | undefined, warning?: string): PublishResult => ({
@@ -83,36 +115,29 @@ const published = (postId: string, url: string | undefined, warning?: string): P
 });
 
 /**
- * Postiz's errors, mapped so the caller knows what is safe:
- *   PublishedWithError   live, with a warning
- *   RefreshToken         token refused before anything was posted (Postiz's contract): failed/refresh_token
- *   Disconnect           failed/disconnected
- *   "may already have published" from the provider: unclear
- *   a write that got a 5xx or no answer: unclear (it may have landed)
- *   rate limit           retry (the platform refused before posting, as the self-host cron assumes)
- *   a network error before any write: retry/network
- *   BadBody otherwise: failed/bad_body (the platform answered no)
- *   anything else after a write: unclear; before any request: failed/invalid
+ * Postiz's errors, mapped so the caller knows what is safe. In order:
+ *   PublishedWithError                       published, with a warning
+ *   "may already have published" (provider)  unclear
+ *   a publishing write went through, or got a 5xx / no answer   unclear
+ *   RefreshToken  failed/refresh_token (Postiz throws it before anything is posted)
+ *   Disconnect    failed/disconnected
+ *   rate limit    retry
+ *   network error before any publishing write   retry/network
+ *   BadBody       failed/bad_body
+ *   anything else: failed if nothing publishing was sent, else unclear
  */
 export function classify(platform: string, err: any, sent: Sent): PublishResult {
   const text = redact(errText(err));
   if (err instanceof EngineError) return { status: 'failed', error: err.message, code: 'invalid' };
   if (err instanceof PublishedWithError) return published(err.releaseId, err.releaseURL, text);
+  if (/may (have )?already (been )?publish|may already be live|check your (account|page) before posting again/i.test(text)) return { status: 'unclear', error: text };
+  if (err instanceof HeldBack || sent.doubtfulWrites > 0 || sent.okPublishWrites > 0) return { status: 'unclear', error: text };
   if (err instanceof RefreshToken) return { status: 'failed', error: text || `${platform} rejected the token`, code: 'refresh_token' };
   if (err instanceof Disconnect) return { status: 'failed', error: text || `${platform} disconnected this channel`, code: 'disconnected' };
-  if (/may (have )?already (been )?publish|may already be live|check your account before posting again/i.test(text)) return { status: 'unclear', error: text };
-  // A write that got a 5xx or no answer may have landed, even if a later retry was rate limited.
-  if (sent.doubtfulWrites > 0) return { status: 'unclear', error: text };
   if (rateLimited(err, text)) return { status: 'retry', reason: 'rate_limit', retryAfterMs: RATE_LIMIT_AFTER_MS };
-  // X goes through node:https, which `sent` cannot see: use its own status code.
-  if (platform === 'x' && !(err instanceof BadBody)) {
-    const status = Number(err?.code ?? err?.status ?? err?.data?.status);
-    if (status >= 400 && status < 500 && status !== 408) return { status: 'failed', error: text, code: 'bad_body' };
-    return { status: 'unclear', error: text };
-  }
-  if (transient(err)) return sent.writes === 0 ? { status: 'retry', reason: 'network' } : { status: 'unclear', error: text };
+  if (transient(err)) return sent.publishWrites === 0 ? { status: 'retry', reason: 'network' } : { status: 'unclear', error: text };
   if (err instanceof BadBody) return { status: 'failed', error: text, code: 'bad_body' };
-  if (sent.writes === 0 && sent.requests === 0) return { status: 'failed', error: text, code: 'invalid' };
+  if (sent.publishWrites === 0) return { status: 'failed', error: text };
   return { status: 'unclear', error: text };
 }
 

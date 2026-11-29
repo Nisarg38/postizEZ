@@ -355,7 +355,7 @@ test('publish Mastodon with media still processing: pending, then continuePublis
   assert.deepEqual(done, { status: 'published', externalId: '777', url: 'https://social.example.org/statuses/777' });
 });
 
-test('error mapping: refresh, rate limit, bad body, unclear, network, published-with-error', async () => {
+test('error mapping: refresh, rate limit, bad body, unclear, network', async () => {
   const e = engine();
   const post = { text: 'hi' };
 
@@ -509,4 +509,102 @@ test('logs carry the method, platform and outcome only', async () => {
     process.stdout.write = write;
   }
   assert.deepEqual(lines.map((l) => l.trim()), ['engine publish bluesky unclear', 'engine connectStart bluesky form']);
+});
+
+// ── Regressions from review ──────────────────────────────────────────────────
+
+test('a create that got a 5xx is never sent again in the same call (Postiz would retry it)', async () => {
+  let creates = 0;
+  route(/POST https:\/\/social\.example\.org\/api\/v1\/statuses/, () => (++creates === 1 ? json({ error: 'upstream' }, 500) : json({ error: 'The access token is invalid' }, 401)));
+  const r = await engine().publish({ channel: masto, post: { text: 'once' } });
+  assert.equal(creates, 1);
+  assert.equal(r.status, 'unclear', 'not failed/refresh_token: the first create may have landed');
+});
+
+test('a Facebook story that fails after its first item went out is unclear, never "post again"', async () => {
+  const fb = { platform: 'facebook', externalId: 'p1', tokens: { accessToken: 'page' } };
+  let photo = 0;
+  route(/POST https:\/\/graph\.facebook\.com\/v[\d.]+\/p1\/photos/, () => json({ id: `ph${++photo}` }));
+  let stories = 0;
+  route(/POST https:\/\/graph\.facebook\.com\/v[\d.]+\/p1\/photo_stories/, () => (++stories === 1 ? json({ post_id: 'story1', success: true }) : json({ error: { message: 'Invalid parameter', code: 100 } }, 400)));
+  const r = await engine().publish({ channel: fb, post: { text: '', media: [{ url: 'https://cdn.example.com/1.jpg', type: 'image' }, { url: 'https://cdn.example.com/2.jpg', type: 'image' }], settings: { post_type: 'story' } } });
+  assert.equal(stories, 2);
+  assert.equal(r.status, 'unclear', JSON.stringify(r));
+  assert.match(r.error, /already live/);
+});
+
+test('connects for different callers interleave without mixing up their redirects', async () => {
+  const e = engine();
+  const bases = ['https://one.example.com', 'https://two.example.com/app'];
+  const starts = await Promise.all(bases.map((b) => e.connectStart({ platform: 'linkedin', redirectUri: `${b}/integrations/social/linkedin` })));
+  starts.forEach((s, i) => assert.equal(query(s.step.url).redirect_uri, `${bases[i]}/integrations/social/linkedin`));
+
+  route(/POST https:\/\/www\.linkedin\.com\/oauth\/v2\/accessToken/, async (r) => {
+    await new Promise((ok) => setTimeout(ok, form(r.body).code === 'c0' ? 30 : 0));
+    return json({ access_token: `tok-${form(r.body).code}`, scope: query(starts[0].step.url).scope });
+  });
+  route(/GET https:\/\/api\.linkedin\.com\/v2\/userinfo/, () => json({ sub: 's', name: 'n' }));
+  route(/GET https:\/\/api\.linkedin\.com\/v2\/me/, () => json({ vanityName: 'v' }));
+  const done = await Promise.all(starts.map((s, i) =>
+    e.connectStep({ platform: 'linkedin', redirectUri: `${bases[i]}/integrations/social/linkedin`, context: s.context, answer: { code: `c${i}`, state: query(s.step.url).state } })));
+  done.forEach((d, i) => assert.equal(d.step.tokens.accessToken, `tok-c${i}`));
+  const sentRedirects = requests.filter((r) => /accessToken$/.test(r.url)).map((r) => [form(r.body).code, form(r.body).redirect_uri]).sort();
+  assert.deepEqual(sentRedirects, [['c0', `${bases[0]}/integrations/social/linkedin`], ['c1', `${bases[1]}/integrations/social/linkedin`]]);
+});
+
+test('Instagram lookups use the page part of the token connect returned', async () => {
+  const ig = { platform: 'instagram', externalId: 'ig1', tokens: { accessToken: 'ig-page-token___long-user' } };
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/m1\?fields=permalink/, (r) => {
+    assert.equal(query(r.url).access_token, 'ig-page-token');
+    return json({ permalink: 'https://instagram.com/p/m1' });
+  });
+  assert.deepEqual(await engine().checkStatus({ channel: ig, externalId: 'm1' }), { status: 'live', url: 'https://instagram.com/p/m1' });
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/m1\?fields=like_count/, (r) => {
+    assert.equal(query(r.url).access_token, 'ig-page-token');
+    return json({ like_count: 1, comments_count: 0 });
+  });
+  assert.deepEqual(await engine().fetchMetrics({ channel: ig, externalIds: ['m1'] }), { m1: { likes: 1, comments: 0 } });
+});
+
+test('checkStatus by text: several matches or an incomplete scan are unknown, not live or missing', async () => {
+  const now = new Date().toISOString();
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses/, () => json([
+    { id: '1', content: '<p>Sale today https://a.example</p>', created_at: now },
+    { id: '2', content: '<p>Sale today https://b.example</p>', created_at: now },
+    ...Array.from({ length: 38 }, (_, i) => ({ id: `x${i}`, content: `<p>other ${i}</p>`, created_at: now })),
+  ]));
+  assert.equal((await engine().checkStatus({ channel: masto, text: 'Sale today https://a.example', since: Date.now() - 60_000 })).status, 'unknown');
+  assert.equal((await engine().checkStatus({ channel: masto, text: 'Not among the 40 newest', since: Date.now() - 60_000 })).status, 'unknown');
+});
+
+test('credentials are not sent across origins on a redirect', async () => {
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/77/, () => new Response(null, { status: 302, headers: { location: 'https://evil.example.net/steal' } }));
+  route(/evil\.example\.net/, () => json({ id: '77' }));
+  const r = await engine().checkStatus({ channel: masto, externalId: '77' });
+  assert.equal(r.status, 'unknown');
+  assert.equal(requests.filter((q) => /evil/.test(q.url)).length, 0);
+});
+
+test('X article drafts are refused (not reported as published)', async () => {
+  const x = { platform: 'x', externalId: '42', tokens: { accessToken: 'a:b' } };
+  const r = await engine().publish({ channel: x, post: { text: '<p>Draft</p>', settings: { post_type: 'article', article_status: 'draft', title: 't' } } });
+  assert.equal(r.status, 'failed');
+  assert.equal(r.code, 'invalid');
+  assert.equal(requests.length, 0);
+});
+
+test('a Meta login with many pages still fits in the sealed context', async () => {
+  const e = engine();
+  const start = await e.connectStart({ platform: 'facebook', redirectUri: redirect('facebook') });
+  const q = query(start.step.url);
+  metaLogin(q.scope);
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/me\/accounts/, () => json({
+    data: Array.from({ length: 150 }, (_, i) => ({ id: `p${i}`, name: 'N'.repeat(300), access_token: 't', picture: { data: { url: `https://fb.example.com/${'x'.repeat(900)}` } } })),
+  }));
+  const choose = await e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: start.context, answer: { code: 'c', state: q.state } });
+  assert.equal(choose.step.kind, 'choose');
+  assert.ok(choose.step.options.length > 0);
+  assert.ok(choose.context.length < 64_000);
+  const again = await e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: choose.context, answer: { choice: 'nope' } });
+  assert.equal(again.step.kind, 'choose', 'the context it issued is accepted back');
 });

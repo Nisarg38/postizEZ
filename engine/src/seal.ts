@@ -12,6 +12,7 @@ const dec = new TextDecoder();
 const keys = new Map<string, Promise<CryptoKey>>();
 
 export const MIN_SECRET_LENGTH = 32;
+const MAX_BLOB = 64_000;
 
 function key(secret: string, purpose: string) {
   const id = `${purpose}\u0000${secret}`;
@@ -33,7 +34,7 @@ function key(secret: string, purpose: string) {
   return k;
 }
 
-const b64u = (b: Uint8Array) => btoa(String.fromCharCode(...b)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const b64u = (b: Uint8Array) => btoa(Array.from(b, (c) => String.fromCharCode(c)).join('')).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const unb64u = (s: string) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
 
 export const requireSecret = (env: { ENGINE_SECRET?: string }) => checkSecret(env.ENGINE_SECRET);
@@ -54,14 +55,16 @@ export async function seal(secret: string | undefined, purpose: string, binding:
   const out = new Uint8Array(iv.length + ct.length);
   out.set(iv);
   out.set(ct, iv.length);
-  return `${VERSION}.${b64u(out)}`;
+  const blob = `${VERSION}.${b64u(out)}`;
+  if (blob.length > MAX_BLOB) throw new EngineError('platform', 'too much state to hand back (e.g. too many pages to choose from)');
+  return blob;
 }
 
 /** Opens a blob sealed for this purpose and binding. Throws EngineError "expired" for anything else. */
 export async function unseal<T>(secret: string | undefined, purpose: string, binding: string, blob: unknown): Promise<T> {
   checkSecret(secret);
   const bad = () => new EngineError('expired', 'This step expired or is not valid. Start again.');
-  if (typeof blob !== 'string' || !blob.startsWith(`${VERSION}.`) || blob.length > 64_000) throw bad();
+  if (typeof blob !== 'string' || !blob.startsWith(`${VERSION}.`) || blob.length > MAX_BLOB) throw bad();
   let plain: ArrayBuffer;
   try {
     const raw = unb64u(blob.slice(VERSION.length + 1));

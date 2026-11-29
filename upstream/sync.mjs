@@ -47,34 +47,55 @@ const resolveFile = (p) => {
   throw new Error(`sync: cannot resolve ${p}`);
 };
 
-// Vendored files that tsconfig.json "paths" replace with a shim: their own
-// npm imports are never bundled, so they need no installing.
-const tsconfig = readFileSync(join(root, 'tsconfig.json'), 'utf8');
-const shimmedFile = (f) => Object.keys(ALIASES).some((a) => f.startsWith(ALIASES[a]) && tsconfig.includes(`"${a}${f.slice(ALIASES[a].length).replace(/\.ts$/, '')}"`));
-
-const files = new Set();
-const npm = new Set();
-const needed = new Set();
-const queue = lock.providers.map((p) => `${SOCIAL}${p}.provider.ts`);
 const importRe = /(?:import|export)\s[^'"]*?from\s+['"]([^'"]+)['"]|import\(\s*['"]([^'"]+)['"]\s*\)|^\s*import\s+['"]([^'"]+)['"]/gm;
 
-while (queue.length) {
-  const file = resolveFile(queue.shift());
-  if (files.has(file)) continue;
-  files.add(file);
+/** A file's Postiz-internal imports (as paths) and npm packages. */
+function importsOf(file) {
+  const out = { files: [], deps: [] };
   const src = readFileSync(join(cache, file), 'utf8');
   for (const m of src.matchAll(importRe)) {
     const spec = m[1] || m[2] || m[3];
     const alias = Object.keys(ALIASES).find((a) => spec.startsWith(a));
-    if (alias) queue.push(ALIASES[alias] + spec.slice(alias.length));
-    else if (spec.startsWith('.')) queue.push(relative(cache, resolve(cache, dirname(file), spec)));
+    if (alias) out.files.push(ALIASES[alias] + spec.slice(alias.length));
+    else if (spec.startsWith('.')) out.files.push(relative(cache, resolve(cache, dirname(file), spec)));
     else if (spec.startsWith('@gitroom/')) throw new Error(`sync: unknown alias ${spec} in ${file}`);
-    else {
-      const dep = spec.startsWith('@') ? spec.split('/').slice(0, 2).join('/') : spec.split('/')[0];
-      npm.add(dep);
-      if (!shimmedFile(file)) needed.add(dep);
-    }
+    else out.deps.push(spec.startsWith('@') ? spec.split('/').slice(0, 2).join('/') : spec.split('/')[0]);
   }
+  return out;
+}
+
+const providerFile = (p) => `${SOCIAL}${p}.provider.ts`;
+const files = new Set();
+const npm = new Set();
+const queue = lock.providers.map(providerFile);
+while (queue.length) {
+  const file = resolveFile(queue.shift());
+  if (files.has(file)) continue;
+  files.add(file);
+  const { files: more, deps } = importsOf(file);
+  queue.push(...more);
+  deps.forEach((d) => npm.add(d));
+}
+
+// Vendored files that tsconfig.json "paths" replace with a shim: neither they
+// nor what only they import is bundled.
+const tsconfig = readFileSync(join(root, 'tsconfig.json'), 'utf8');
+const shimmedFile = (f) => Object.keys(ALIASES).some((a) => f.startsWith(ALIASES[a]) && tsconfig.includes(`"${a}${f.slice(ALIASES[a].length).replace(/\.ts$/, '')}"`));
+
+/** The npm packages a Worker bundles, starting from its providers. */
+function bundledDeps(providers) {
+  const seen = new Set();
+  const deps = new Set();
+  const q = providers.map(providerFile);
+  while (q.length) {
+    const file = resolveFile(q.shift());
+    if (seen.has(file) || shimmedFile(file)) continue;
+    seen.add(file);
+    const { files: more, deps: d } = importsOf(file);
+    q.push(...more);
+    d.forEach((x) => deps.add(x));
+  }
+  return deps;
 }
 
 rmSync(vendor, { recursive: true, force: true });
@@ -96,20 +117,27 @@ const manifest = {
 writeFileSync(join(vendor, 'MANIFEST.json'), JSON.stringify(manifest, null, 2) + '\n');
 writeFileSync(lockPath, JSON.stringify(lock, null, 2) + '\n');
 
-// Every npm import must be either installed or shimmed, so a new upstream
-// dependency fails here instead of at runtime.
+// Every npm import must be either installed or shimmed, for each Worker on
+// its own: the self-host edition (wrangler.jsonc; providers not marked
+// engineOnly in the lock) and the engine (engine/wrangler.jsonc; all of them).
+// A new upstream dependency fails here instead of at runtime.
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
-// Shims live in the wrangler.jsonc "alias" of either Worker (the self-host
-// edition and engine/) and in tsconfig.json "paths".
-const shims = ['wrangler.jsonc', 'engine/wrangler.jsonc', 'tsconfig.json']
-  .filter((f) => existsSync(join(root, f)))
-  .map((f) => readFileSync(join(root, f), 'utf8'))
-  .join('\n');
-const missing = manifest.npmImports.filter(
-  (d) => needed.has(d) && !(pkg.dependencies || {})[d] && !shims.includes(`"${d}"`)
-);
+const read = (f) => (existsSync(join(root, f)) ? readFileSync(join(root, f), 'utf8') : '');
+const workers = [
+  { name: 'self-host', config: 'wrangler.jsonc', providers: lock.providers.filter((p) => !(lock.engineOnly || []).includes(p)) },
+  { name: 'engine', config: 'engine/wrangler.jsonc', providers: lock.providers },
+];
 console.log(`postiz ${lock.tag} @ ${lock.sha.slice(0, 7)}: ${files.size} files vendored`);
-if (missing.length) {
-  console.error(`sync: new upstream dependencies need installing or shimming: ${missing.join(', ')}`);
-  process.exit(1);
+let failed = false;
+for (const w of workers) {
+  if (!existsSync(join(root, w.config))) continue;
+  const shims = read(w.config) + tsconfig;
+  const missing = [...bundledDeps(w.providers)].filter(
+    (d) => !builtin(d) && !(pkg.dependencies || {})[d] && !shims.includes(`"${d}"`)
+  );
+  if (missing.length) {
+    console.error(`sync: new upstream dependencies need installing or shimming for the ${w.name} Worker (${w.config}): ${missing.join(', ')}`);
+    failed = true;
+  }
 }
+if (failed) process.exit(1);

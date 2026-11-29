@@ -41,14 +41,16 @@ const norm = (s: string) =>
     .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'")
     .replace(/https?:\/\/\S+/g, '')
     .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 120);
+    .trim();
 
 const instanceOf = (ch: ChannelRef) => JSON.parse(accountOf(ch).customInstanceDetails!).instanceUrl as string;
 
+/** Instagram channels hold Postiz's "<page token>___<user token>"; Graph calls take the page token. */
+const graphToken = (ch: ChannelRef) => (ch.platform === 'instagram' ? ch.tokens.accessToken.split('___')[0] : ch.tokens.accessToken);
+
 export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string, text?: string, since?: number): Promise<StatusResult> {
   const a = accountOf(ch);
-  const token = ch.tokens.accessToken;
+  const token = graphToken(ch);
   try {
     if (externalId) {
       const id = String(externalId);
@@ -89,30 +91,40 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
     if (!text?.trim()) return { status: 'unknown', error: 'pass externalId, or text (and since) to look for the post' };
     const want = norm(text);
     const from = Math.max(Number(since) || 0, Date.now() - MAX_SEARCH_MS);
-    const found = (items: { text: string; at: string | number; id: string; url?: string }[]): StatusResult => {
-      const hit = items.find((i) => norm(i.text) === want && Date.parse(String(i.at)) >= from - 60_000);
-      return hit ? { status: 'live', externalId: hit.id, ...(hit.url ? { url: hit.url } : {}) } : { status: 'missing' };
+    if (!want) return { status: 'unknown', error: 'the text has nothing to match on besides links' };
+    /**
+     * Live only for exactly one match; several matches (e.g. posts that differ
+     * only in a link) are unknown. Missing only when the page reached back past
+     * `since`; otherwise the post may be further back: unknown.
+     */
+    const found = (items: { text: string; at: string | number; id: string; url?: string }[], full: boolean): StatusResult => {
+      const recent = items.filter((i) => Date.parse(String(i.at)) >= from - 60_000);
+      const hits = recent.filter((i) => norm(i.text) === want);
+      if (hits.length === 1) return { status: 'live', externalId: hits[0].id, ...(hits[0].url ? { url: hits[0].url } : {}) };
+      if (hits.length > 1) return { status: 'unknown', error: `${hits.length} posts match this text; check by externalId` };
+      const reachedSince = items.some((i) => Date.parse(String(i.at)) < from - 60_000);
+      return reachedSince || !full ? { status: 'missing' } : { status: 'unknown', error: 'the post may be older than the posts the platform returned' };
     };
     switch (a.platform) {
       case 'mastodon': {
         const list = await getJSON(`${instanceOf(ch)}/api/v1/accounts/${encodeURIComponent(a.internalId)}/statuses?limit=40&exclude_reblogs=true`, { authorization: `Bearer ${token}` });
-        return found(list.map((s: any) => ({ text: s.content, at: s.created_at, id: s.id, url: s.url })));
+        return found(list.map((s: any) => ({ text: s.content, at: s.created_at, id: s.id, url: s.url })), list.length >= 40);
       }
       case 'bluesky': {
         const r = await getJSON(`${BSKY_APPVIEW}/app.bsky.feed.getAuthorFeed?actor=${encodeURIComponent(a.internalId)}&limit=50&filter=posts_no_replies`);
-        return found((r.feed || []).map((f: any) => ({ text: f.post?.record?.text, at: f.post?.record?.createdAt, id: f.post?.uri, url: `https://bsky.app/profile/${a.internalId}/post/${String(f.post?.uri).split('/').pop()}` })));
+        return found((r.feed || []).map((f: any) => ({ text: f.post?.record?.text, at: f.post?.record?.createdAt, id: f.post?.uri, url: `https://bsky.app/profile/${a.internalId}/post/${String(f.post?.uri).split('/').pop()}` })), !!r.cursor && (r.feed || []).length >= 50);
       }
       case 'facebook': {
         const r = await getJSON(`${GRAPH}/${encodeURIComponent(a.internalId)}/posts?fields=message,created_time,permalink_url&since=${Math.floor(from / 1000) - 60}&limit=50&access_token=${encodeURIComponent(token)}`);
-        return found((r.data || []).map((p: any) => ({ text: p.message, at: p.created_time, id: p.id, url: p.permalink_url })));
+        return found((r.data || []).map((p: any) => ({ text: p.message, at: p.created_time, id: p.id, url: p.permalink_url })), !!r.paging?.next);
       }
       case 'instagram': {
         const r = await getJSON(`${GRAPH}/${encodeURIComponent(a.internalId)}/media?fields=caption,timestamp,permalink&limit=50&access_token=${encodeURIComponent(token)}`);
-        return found((r.data || []).map((p: any) => ({ text: p.caption, at: p.timestamp, id: p.id, url: p.permalink })));
+        return found((r.data || []).map((p: any) => ({ text: p.caption, at: p.timestamp, id: p.id, url: p.permalink })), !!r.paging?.next);
       }
       case 'x': {
         const r = await xClient(env, token).v2.userTimeline(a.internalId, { start_time: new Date(from - 60_000).toISOString(), max_results: 50, exclude: ['replies', 'retweets'], 'tweet.fields': ['created_at'] });
-        return found((r.tweets || []).map((t: any) => ({ text: t.text, at: t.created_at, id: t.id, url: `https://x.com/i/status/${t.id}` })));
+        return found((r.tweets || []).map((t: any) => ({ text: t.text, at: t.created_at, id: t.id, url: `https://x.com/i/status/${t.id}` })), !!r.meta?.next_token);
       }
       default:
         return { status: 'unknown', error: `${a.platform} posts can only be checked by externalId` };
@@ -128,7 +140,7 @@ export async function fetchMetrics(env: Env, ch: ChannelRef, ids: string[]): Pro
   const a = accountOf(ch);
   if (!Array.isArray(ids) || ids.some((i) => typeof i !== 'string' || !i)) throw new EngineError('invalid', 'externalIds must be a list of post ids');
   if (ids.length > 100) throw new EngineError('invalid', 'at most 100 externalIds per call');
-  const token = ch.tokens.accessToken;
+  const token = graphToken(ch);
   const out: Record<string, PostMetrics> = {};
   const n = (v: unknown) => (Number.isFinite(Number(v)) ? Number(v) : 0);
   const each = async (fn: (id: string) => Promise<PostMetrics | undefined>) => {

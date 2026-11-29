@@ -10,5 +10,10 @@
     "bluesky",
     "mastodon.custom",
     "linkedin"
+  ],
+  "engineOnly": [
+    "bluesky",
+    "mastodon.custom",
+    "linkedin"
   ]
 }
