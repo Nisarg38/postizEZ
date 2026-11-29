@@ -1041,3 +1041,169 @@ test('a Reel whose cover upload fails is pending, then published with the warnin
   assert.equal(done.externalId, '7654321');
   assert.match(done.warning, /cover not set/);
 });
+
+// ── Per-call app credentials ─────────────────────────────────────────────────
+
+const APP_A = { clientId: 'app-a-id', clientSecret: 'app-a-secret-value' };
+const APP_B = { clientId: 'app-b-id', clientSecret: 'app-b-secret-value' };
+const consumerKey = (r) => /oauth_consumer_key="([^"]+)"/.exec(r.headers.authorization || '')?.[1];
+const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
+
+test('per-call app: interleaved X publishes each sign with their own app, without touching the environment', async () => {
+  let n = 0;
+  route(/POST https:\/\/api\.(twitter|x)\.com\/2\/tweets/, async (r) => {
+    const key = consumerKey(r);
+    await pause(key === APP_A.clientId ? 40 : key === APP_B.clientId ? 10 : 0);
+    return json({ data: { id: `t-${key}-${++n}`, text: 'x' } });
+  });
+  const e = engine();
+  const calls = [APP_A, APP_B, undefined, APP_A, APP_B];
+  const results = await Promise.all(calls.map((app, i) => e.publish({ channel: xch, post: { text: `post ${i}` }, ...(app ? { app } : {}) })));
+  results.forEach((r) => assert.equal(r.status, 'published', JSON.stringify(r)));
+  const keys = requests.filter((q) => /2\/tweets/.test(q.url)).map((q) => [JSON.parse(q.body).text, consumerKey(q)]).sort();
+  assert.deepEqual(keys, [['post 0', 'app-a-id'], ['post 1', 'app-b-id'], ['post 2', 'test-x-key'], ['post 3', 'app-a-id'], ['post 4', 'app-b-id']]);
+  // The signature uses the secret, but no request carries it, and the environment never held it.
+  for (const q of requests) assert.doesNotMatch(JSON.stringify(q), /app-[ab]-secret-value/);
+  assert.equal(process.env.X_API_KEY, 'test-x-key');
+  assert.equal(process.env.X_API_SECRET, 'test-x-secret');
+  assert.doesNotMatch(JSON.stringify(process.env), /app-[ab]-/);
+
+  // checkStatus and fetchMetrics on X sign with the call's app too.
+  reset();
+  route(/GET https:\/\/api\.(twitter|x)\.com\/2\/tweets\/114/, () => json({ data: { id: '114', text: 'hi' } }));
+  route(/GET https:\/\/api\.(twitter|x)\.com\/2\/tweets\?/, () => json({ data: [{ id: '114', public_metrics: { like_count: 2, reply_count: 1 } }] }));
+  await Promise.all([
+    e.checkStatus({ channel: xch, externalId: '114', app: APP_A }),
+    e.fetchMetrics({ channel: xch, externalIds: ['114'], app: APP_B }),
+    e.checkStatus({ channel: xch, externalId: '114' }),
+  ]);
+  assert.deepEqual(requests.map((q) => [new URL(q.url).pathname, consumerKey(q)]).sort(), [['/2/tweets', 'app-b-id'], ['/2/tweets/114', 'app-a-id'], ['/2/tweets/114', 'test-x-key']]);
+});
+
+test('per-call app: works without engine keys, and interleaved LinkedIn connects keep their own app', async () => {
+  const bare = engine({ ENGINE_SECRET: env.ENGINE_SECRET });
+  await rejects(bare.connectStart({ platform: 'linkedin', redirectUri: redirect('linkedin') }), 'not_configured');
+  const apps = [APP_A, APP_B];
+  const starts = await Promise.all(apps.map((app) => bare.connectStart({ platform: 'linkedin', redirectUri: redirect('linkedin'), app })));
+  starts.forEach((s, i) => assert.equal(query(s.step.url).client_id, apps[i].clientId));
+  for (const s of starts) {
+    assert.doesNotMatch(JSON.stringify(s), /secret-value/);
+    assert.doesNotMatch(Buffer.from(s.context.slice(3), 'base64url').toString('latin1'), /app-[ab]-/, 'the sealed context is encrypted');
+  }
+
+  route(/POST https:\/\/www\.linkedin\.com\/oauth\/v2\/accessToken/, async (r) => {
+    const f = form(r.body);
+    await pause(f.client_id === APP_A.clientId ? 40 : 0);
+    return json({ access_token: `tok-${f.client_id}`, refresh_token: 'rt', expires_in: 3600, scope: query(starts[0].step.url).scope });
+  });
+  route(/GET https:\/\/api\.linkedin\.com\/v2\/userinfo/, () => json({ sub: 's', name: 'n' }));
+  route(/GET https:\/\/api\.linkedin\.com\/v2\/me/, () => json({ vanityName: 'v' }));
+  // The app travels in the sealed context: connectStep needs no app, or the same one.
+  const done = await Promise.all(starts.map((s, i) =>
+    bare.connectStep({ platform: 'linkedin', redirectUri: redirect('linkedin'), context: s.context, answer: { code: `c${i}`, state: query(s.step.url).state }, ...(i ? { app: apps[i] } : {}) })));
+  done.forEach((d, i) => assert.equal(d.step.tokens.accessToken, `tok-${apps[i].clientId}`));
+  const sent = requests.filter((r) => /accessToken$/.test(r.url)).map((r) => [form(r.body).code, form(r.body).client_id, form(r.body).client_secret]).sort();
+  assert.deepEqual(sent, [['c0', APP_A.clientId, APP_A.clientSecret], ['c1', APP_B.clientId, APP_B.clientSecret]]);
+
+  // Another app (or none, for a connect that has one) is refused.
+  const q = query(starts[0].step.url);
+  await rejects(bare.connectStep({ platform: 'linkedin', redirectUri: redirect('linkedin'), context: starts[0].context, answer: { code: 'c', state: q.state }, app: APP_B }), 'invalid');
+  const plain = await engine().connectStart({ platform: 'linkedin', redirectUri: redirect('linkedin') });
+  await rejects(engine().connectStep({ platform: 'linkedin', redirectUri: redirect('linkedin'), context: plain.context, answer: { code: 'c', state: query(plain.step.url).state }, app: APP_A }), 'invalid');
+
+  // refreshToken uses the call's app.
+  reset();
+  route(/POST https:\/\/www\.linkedin\.com\/oauth\/v2\/accessToken/, (r) => json({ access_token: `fresh-${form(r.body).client_id}`, expires_in: 3600 }));
+  route(/GET https:\/\/api\.linkedin\.com\/v2\/userinfo/, () => json({ sub: 's', name: 'n' }));
+  route(/GET https:\/\/api\.linkedin\.com\/v2\/me/, () => json({ vanityName: 'v' }));
+  const t = await bare.refreshToken({ channel: { ...li, tokens: { accessToken: 'old', refreshToken: 'rt' } }, app: APP_B });
+  assert.equal(t.accessToken, `fresh-${APP_B.clientId}`);
+  assert.equal(form(requests.find((r) => /accessToken$/.test(r.url)).body).client_secret, APP_B.clientSecret);
+});
+
+test('per-call app: a Meta connect keeps its app through the page pick', async () => {
+  const e = engine();
+  const start = await e.connectStart({ platform: 'facebook', redirectUri: redirect('facebook'), app: APP_A });
+  const q = query(start.step.url);
+  assert.equal(q.client_id, APP_A.clientId);
+  metaLogin(q.scope);
+  const choose = await e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: start.context, answer: { code: 'fb-code', state: q.state } });
+  const exchange = requests.filter((r) => /oauth\/access_token/.test(r.url)).map((r) => query(r.url));
+  assert.ok(exchange.length >= 1);
+  for (const x of exchange) {
+    assert.equal(x.client_id, APP_A.clientId);
+    assert.equal(x.client_secret, APP_A.clientSecret);
+  }
+  assert.doesNotMatch(JSON.stringify(choose), /secret-value/);
+  await rejects(e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: choose.context, answer: { choice: 'p2' }, app: APP_B }), 'invalid');
+  const done = await e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: choose.context, answer: { choice: 'p2' } });
+  assert.equal(done.step.kind, 'done');
+});
+
+test('per-call app: a pending publish continues only with the app it started with', async () => {
+  const page = { platform: 'facebook', externalId: '1234567', tokens: { accessToken: 'page' } };
+  route(/POST https:\/\/graph\.facebook\.com\/v[\d.]+\/1234567\/video_reels/, (r) => (form(r.body).upload_phase === 'start' ? json({ video_id: '7654321', upload_url: 'https://rupload.facebook.com/video-upload/v25.0/7654321' }) : json({ success: true })));
+  route(/POST https:\/\/rupload\.facebook\.com\//, () => json({ success: true }));
+  let reads = 0;
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/7654321\?/, () => (++reads === 1
+    ? json({ status: { video_status: 'processing', publishing_phase: { status: 'not_started' } }, published: false })
+    : json({ status: { video_status: 'ready', processing_phase: { status: 'complete' }, publishing_phase: { status: 'complete' } }, published: true })));
+  const e = engine();
+  const r = await e.publish({ channel: page, post: { text: 'reel', media: [{ url: 'https://cdn.example.com/v.mp4', type: 'video' }] }, app: APP_A });
+  assert.equal(r.status, 'pending', JSON.stringify(r));
+  await rejects(e.continuePublish({ channel: page, pending: r.pending }), 'expired');
+  await rejects(e.continuePublish({ channel: page, pending: r.pending, app: APP_B }), 'expired');
+  assert.equal((await e.continuePublish({ channel: page, pending: r.pending, app: APP_A })).status, 'published');
+});
+
+test('per-call app: refused where it does not apply or is malformed, without echoing it', async () => {
+  const e = engine();
+  const bad = { clientId: 'id', clientSecret: 'has spaces secret-value' };
+  const r = await e.publish({ channel: xch, post: { text: 'hi' }, app: bad });
+  assert.equal(r.status, 'failed');
+  assert.equal(r.code, 'invalid');
+  assert.doesNotMatch(JSON.stringify(r), /secret-value/);
+  for (const app of [{ clientId: 'id' }, 'id:secret', { clientId: '', clientSecret: 's' }, { clientId: 'a\r\nb', clientSecret: 's' }]) {
+    assert.equal((await e.publish({ channel: xch, post: { text: 'hi' }, app })).code, 'invalid', JSON.stringify(app));
+  }
+  assert.equal((await e.publish({ channel: masto, post: { text: 'hi' }, app: APP_A })).code, 'invalid', 'Mastodon has no app keys');
+  await rejects(e.connectStart({ platform: 'bluesky', redirectUri: redirect('bluesky'), app: APP_A }), 'invalid');
+  await rejects(e.checkStatus({ channel: bsky, externalId: 'at://did:plc:me/app.bsky.feed.post/1', app: APP_A }), 'invalid');
+  await rejects(e.refreshToken({ channel: xch, app: { clientId: 'x' } }), 'invalid');
+  assert.equal(requests.length, 0, 'nothing was sent');
+});
+
+test('per-call app: a secret echoed by the platform is not returned or logged', async () => {
+  const lines = [];
+  const write = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (chunk, ...rest) => {
+    if (String(chunk).startsWith('engine ')) {
+      lines.push(String(chunk));
+      return true;
+    }
+    return write(chunk, ...rest);
+  };
+  try {
+    const e = engine();
+    const start = await e.connectStart({ platform: 'linkedin', redirectUri: redirect('linkedin'), app: APP_A });
+    route(/POST https:\/\/www\.linkedin\.com\/oauth\/v2\/accessToken/, (r) => json({ error: 'invalid_client', error_description: `bad client secret ${form(r.body).client_secret} (plain)` }, 401));
+    // The request carries no app: the secret is only in the sealed context, and is still cut out.
+    await assert.rejects(e.connectStep({ platform: 'linkedin', redirectUri: redirect('linkedin'), context: start.context, answer: { code: 'c', state: query(start.step.url).state } }), (err) => {
+      assert.doesNotMatch(String(err.message), /secret-value/);
+      return true;
+    });
+    route(/POST https:\/\/api\.(twitter|x)\.com\/2\/tweets/, () => json({ title: 'Forbidden', detail: `app ${APP_B.clientSecret} is suspended` }, 403));
+    const r = await e.publish({ channel: xch, post: { text: 'hi' }, app: APP_B });
+    assert.equal(r.status, 'failed');
+    assert.doesNotMatch(JSON.stringify(r), /secret-value/);
+    route(/POST https:\/\/www\.linkedin\.com\/oauth\/v2\/accessToken/, () => json({ error: `no such secret ${APP_A.clientSecret}` }, 500));
+    await assert.rejects(e.refreshToken({ channel: { ...li, tokens: { accessToken: 'old', refreshToken: 'rt' } }, app: APP_A }), (err) => {
+      assert.doesNotMatch(String(err.message), /secret-value/);
+      return true;
+    });
+  } finally {
+    process.stdout.write = write;
+  }
+  assert.ok(lines.length >= 3);
+  for (const l of lines) assert.doesNotMatch(l, /app-[ab]-/);
+});

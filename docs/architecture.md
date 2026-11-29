@@ -37,6 +37,7 @@ engine/                   the engine Worker: stateless RPC, no storage (docs/eng
   src/publish.ts          publish, continuePublish, refreshToken, error mapping
   src/lookup.ts           checkStatus and fetchMetrics (read-only)
   src/seal.ts             AES-GCM sealed blobs bound to a purpose and channel
+  src/appkeys.ts          per-call app credentials: a per-call view of process.env
 upstream/                 everything that comes from Postiz
   postiz.lock.json        pinned release (tag + SHA) and provider list
   sync.mjs                copies the pinned files into vendor/, byte for byte

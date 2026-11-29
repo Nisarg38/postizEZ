@@ -43,11 +43,13 @@ The types are in [`engine/src/types.ts`](../engine/src/types.ts); copy them into
 | `validate({ platform, post })` | Checks a post against Postiz's rules for that platform: length (X counts links as 23), media count and types, settings. Offline. |
 | `publish({ channel, post })` | One publish attempt. Returns a `PublishResult`. |
 | `continuePublish({ channel, pending })` | Carries on a `pending` publish. Returns a `PublishResult`. |
-| `checkStatus({ channel, externalId?, text?, since? })` | After an `unclear` result: is the post live? By `externalId`, or by matching `text` (links ignored) among the channel's latest posts since `since` (at most 7 days back). By text, the answer is `unknown` unless the platform's results reach back past `since`. Within that range, one match is `live`, none is `missing`, and several are `unknown`. Mastodon's `Link: rel="next"` counts as "more posts exist". For Bluesky, the engine asks the account's own server, which sees a new post at once (the public AppView can lag behind it); reposts are not in it. An answer that isn't the expected JSON is `unknown`, never `missing`. Read-only. |
+| `checkStatus({ channel, externalId?, text?, since? })` | After an `unclear` result: is the post live? By `externalId`, or by matching `text` (links ignored) among the channel's latest posts since `since` (at most 7 days back). See [Checking a post](#checking-a-post). Read-only. |
 | `refreshToken({ channel })` | The platform's token refresh. Returns the new `ChannelTokens`. |
 | `connectStart({ platform, redirectUri })` | First step of connecting a channel. |
 | `connectStep({ platform, redirectUri, context, answer })` | The next step, given the answer to the previous one. |
 | `fetchMetrics({ channel, externalIds })` | Likes and comments per post. |
+
+Every method that uses app keys also takes an optional `app` (see [Per-call app credentials](#per-call-app-credentials)).
 
 A **channel** is `{ platform, externalId, tokens }`, exactly as `connectStep` returned them when it finished (`account.externalId` and `tokens`).
 
@@ -99,6 +101,31 @@ Instagram's `media_publish` error 2207051 ("action is blocked") sometimes comes 
 
 X articles (`post_type: article`) need `article_status: published`. Postiz creates a draft for anything else, which would not be a published post, so the engine refuses them as `failed/invalid`.
 
+### Checking a post
+
+`missing` tells the caller the post is **not** live, so the caller may post it again. The engine answers `missing` only with proof; everything else is `unknown`, and the caller should check again later or look by hand.
+
+By `externalId`, `missing` comes only from a single-post endpoint's documented not-found answer, received directly (no redirect) as JSON:
+
+| Platform | Endpoint | `missing` only for | Otherwise |
+|---|---|---|---|
+| Mastodon | `GET /api/v1/statuses/:id` | `404` `{"error":"Record not found"}` | `live` if the status with that id comes back |
+| Bluesky | `com.atproto.repo.getRecord` on the account's PDS | `400` `{"error":"RecordNotFound"}` | `live` if the record with that URI comes back |
+| X | `GET /2/tweets/:id` | `200`, no `data`, exactly one `resource-not-found` error for that tweet id | `live` if the tweet with that id comes back |
+| Facebook, Instagram, LinkedIn | the post by id | never: their not-found errors also cover posts the token cannot read (Graph code 100: "does not exist, cannot be loaded due to missing permissions") | `live` if the post with that id comes back |
+
+By `text`, the engine reads one bounded list (Bluesky: up to 3 pages). Within the window, one match is `live`, several are `unknown`, and none is `missing` only when the list provably covers the window:
+
+- every entry has the fields the engine needs (id, text, time), and the envelope and its pagination metadata are well formed;
+- there is no next page (Mastodon: fewer than 40 posts and no `Link` with `rel="next"`; Facebook, Instagram: no `paging.next`; X: no `next_token`), or the list, in the API's own order, already reaches past the window;
+- X: an answer with no `data` counts as empty only with `meta.result_count` 0 and no `next_token`.
+
+The Mastodon `Link` header is parsed as RFC 8288 (relations compared case-insensitively, quoted parameters skipped); a header that does not parse is `unknown`.
+
+Bluesky: the engine resolves the account's DID to its current PDS (`did:plc` through `plc.directory`, `did:web` through its domain) and asks that server, because the SDK writes to the PDS named in the DID document, which may not be the server the account logs in through. If the DID document does not name exactly one public `https` PDS, the answer is `unknown`. The PDS lists records by record key, newest first, and a post's key (a TID) is its write time, so coverage is judged by key, never by `createdAt` (which the client sets). Bluesky lookups never follow a redirect. Reposts are not in the account's repository.
+
+An `unknown` answer's `error` is fixed text: the platform and the HTTP status (`"mastodon lookup failed (HTTP 500)"`), never what the platform said, so nothing the platform echoes (a token, say) comes back.
+
 ### Connecting
 
 Each step is a `redirect`, a `form`, a `choose` (pick one), or `done` with the tokens and the account:
@@ -122,7 +149,27 @@ Redirect rules, for every request the engine makes:
 - Reads that carry credentials (an `Authorization` or `Cookie` header, or a token, code or client secret in the URL, as in Meta's token exchanges) follow redirects only within the same origin. A server cannot bounce a token to another host.
 - Other reads, such as media files on a CDN, follow redirects as usual.
 
-Postiz reads the redirect base from `process.env.FRONTEND_URL`. The engine sets it in the same synchronous turn in which it calls the provider. Every provider reads it before its first `await`, so interleaved connects for different callers each get their own base. A test runs interleaved connects to keep this true across Postiz updates.
+Postiz reads the redirect base from `process.env.FRONTEND_URL`. The engine puts each connect's base in that call's own environment scope (the same mechanism as [per-call app credentials](#per-call-app-credentials)), and also sets it in the same synchronous turn in which it calls the provider (every provider reads it before its first `await`). Interleaved connects for different callers each get their own base. A test runs interleaved connects to keep this true across Postiz updates.
+
+### Per-call app credentials
+
+By default the platform app keys are the engine's secrets (see [Deploy](#deploy)). A call can use a different developer app instead, for example one app per channel, by passing `app: { clientId, clientSecret }`:
+
+| Platform | `clientId` / `clientSecret` | Used for |
+|---|---|---|
+| X | API key / API secret | everything (X signs every request with the app, OAuth 1.0a) |
+| LinkedIn | client id / client secret | connect, `refreshToken` |
+| Facebook, Instagram | Meta app id / app secret | connect (publishing uses the Page token; `app` is accepted and only binds a `pending` blob) |
+| Bluesky, Mastodon | none | `app` is refused (`invalid`): Bluesky uses an app password, and Mastodon registers an app on each server during connect |
+
+`app` is optional on `publish`, `continuePublish`, `checkStatus`, `refreshToken`, `connectStart`, `connectStep` and `fetchMetrics`. Without it, behaviour is exactly as before. With it, the engine's own keys for that platform are not needed.
+
+- **A connect keeps its app.** `connectStart`'s `app` is sealed (encrypted) into `context`, and the later steps use it. `connectStep` may leave `app` out; if it passes one, it must be the same, else `invalid`. A connect started without `app` refuses one later.
+- **A pending publish keeps its app.** A `pending` blob is bound to the app's `clientId` it was published with; `continuePublish` must pass the same `app` (or none, if the publish had none), else `expired`.
+- **Use a channel with the app it was connected with.** Tokens belong to the app that issued them.
+- **Isolated per call.** Postiz's providers read app keys from `process.env`, which a Worker isolate shares between the calls it runs at once. The engine never writes a per-call credential there. At load it replaces `process.env` with a read-through view: a key in the current call's `AsyncLocalStorage` scope wins, everything else comes from the real environment. Another in-flight call sees only its own scope, or the engine's secrets. The providers read keys inside the call (each method builds its own client), and `AsyncLocalStorage` follows the call through awaits, timers and `fetch`. Tests interleave calls with different apps. If a runtime does not allow the view, a call with `app` fails with `not_configured` instead of falling back.
+- **Never logged or returned.** The log line is unchanged (method, platform, outcome). The secret is cut out of every message and result the call returns, even when a platform echoes it, and a malformed `app` is refused without repeating it. `clientId` and `clientSecret` must be printable ASCII without spaces, at most 512 characters.
+
 
 ### Errors
 
@@ -131,7 +178,7 @@ Methods that return tokens or steps throw when they cannot. Over RPC the caller 
 | `code` | Meaning |
 |---|---|
 | `invalid` | Malformed request (unknown platform, bad redirectUri, missing tokens) |
-| `not_configured` | `ENGINE_SECRET` or the platform's app keys are not set |
+| `not_configured` | `ENGINE_SECRET` or the platform's app keys are not set (and the call passed no `app`) |
 | `not_supported` | The platform has no such API (e.g. LinkedIn metrics) |
 | `expired` | A sealed blob is expired, tampered with, or for something else; start again |
 | `reconnect` | The platform cannot refresh this channel's tokens: connect it again |
@@ -161,6 +208,7 @@ The first version of this interface could not express everything the providers d
 5. `EngineMedia` gains an optional `thumbnail` (video covers).
 6. `redirectUri` must end in `/integrations/social/<platform>`.
 7. `fetchMetrics` throws `EngineError` `not_supported` for platforms without metrics.
+8. `AppCredentials` (`{ clientId, clientSecret }`), and an optional `app?: AppCredentials` on `publish`, `continuePublish`, `checkStatus`, `refreshToken`, `connectStart`, `connectStep` and `fetchMetrics`: a per-call developer app (see [Per-call app credentials](#per-call-app-credentials)).
 
 ## Deploy
 
@@ -174,7 +222,7 @@ npx wrangler secret put LINKEDIN_CLIENT_ID -c engine/wrangler.jsonc  # and LINKE
 npm run deploy:engine
 ```
 
-Bluesky and Mastodon need no app keys. In each platform app, register `https://<your app>/integrations/social/<platform>` as the redirect URL, where `<your app>` is the calling Worker's public address.
+Bluesky and Mastodon need no app keys. A platform's keys may be left out if every call for it passes its own `app`. In each platform app, register `https://<your app>/integrations/social/<platform>` as the redirect URL, where `<your app>` is the calling Worker's public address.
 
 Deploying does not give the engine an address: `wrangler deploy` reports no URL. Keep `workers_dev`, `preview_urls` and the absence of routes as they are.
 
