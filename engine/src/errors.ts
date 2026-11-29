@@ -25,13 +25,8 @@ export const useSecrets = (fn: () => string[]) => {
   secrets = fn;
 };
 
-/**
- * Cuts a secret out of text, as written and URL- or form-encoded, and the
- * start of one left at the end of text that was cut short elsewhere.
- */
-export function cut(text: string, secret: unknown): string {
-  if (typeof secret !== 'string' || !secret) return text;
-  let out = String(text);
+/** A secret as written, URL-encoded and form-encoded. */
+function formsOf(secret: string): string[] {
   const forms = new Set([secret]);
   try {
     forms.add(encodeURIComponent(secret));
@@ -39,7 +34,17 @@ export function cut(text: string, secret: unknown): string {
   } catch {
     // not encodable (a lone surrogate): only the plain form can appear
   }
-  for (const form of forms) {
+  return [...forms];
+}
+
+/**
+ * Cuts a secret out of text, as written and URL- or form-encoded, and the
+ * start of one left at the end of text that was cut short elsewhere.
+ */
+export function cut(text: string, secret: unknown): string {
+  if (typeof secret !== 'string' || !secret) return text;
+  let out = String(text);
+  for (const form of formsOf(secret)) {
     out = out.split(form).join('…');
     for (let k = Math.min(form.length - 1, out.length); k >= 3; k--) {
       if (out.endsWith(form.slice(0, k))) {
@@ -51,9 +56,9 @@ export function cut(text: string, secret: unknown): string {
   return out;
 }
 
-/** Does any string in this value (tokens, at any depth) contain the secret? */
+/** Does any string in this value (tokens, at any depth) contain the secret, as written or encoded? */
 const carries = (v: unknown, secret: string): boolean =>
-  typeof v === 'string' ? v.includes(secret) : !!v && typeof v === 'object' && Object.values(v).some((x) => carries(x, secret));
+  typeof v === 'string' ? formsOf(secret).some((f) => v.includes(f)) : !!v && typeof v === 'object' && Object.values(v).some((x) => carries(x, secret));
 
 /** Cuts the secret out of a result's diagnostics (ids, URLs and sealed blobs untouched); refuses tokens that carry it. */
 export function clean<R>(r: R, secret: string): R {
