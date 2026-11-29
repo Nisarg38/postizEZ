@@ -15,8 +15,9 @@ const MAX_SEARCH_MS = 7 * 24 * 3600_000;
 
 class Missing extends Error {}
 
-async function getJSON(url: string, headers: Record<string, string> = {}) {
+async function getJSON(url: string, headers: Record<string, string> = {}, meta?: { link?: string }) {
   const res = await fetch(url, { headers });
+  if (meta) meta.link = res.headers.get('link') || '';
   if (res.status === 404 || res.status === 410) throw new Missing();
   const body: any = await res.json().catch(() => ({}));
   if (!res.ok || body?.error) {
@@ -108,12 +109,15 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
     };
     switch (a.platform) {
       case 'mastodon': {
-        const list = await getJSON(`${instanceOf(ch)}/api/v1/accounts/${encodeURIComponent(a.internalId)}/statuses?limit=40&exclude_reblogs=true`, { authorization: `Bearer ${token}` });
-        return found(list.map((s: any) => ({ text: s.content, at: s.created_at, id: s.id, url: s.url })), list.length >= 40);
+        const meta: { link?: string } = {};
+        const list = await getJSON(`${instanceOf(ch)}/api/v1/accounts/${encodeURIComponent(a.internalId)}/statuses?limit=40&exclude_reblogs=true`, { authorization: `Bearer ${token}` }, meta);
+        return found(list.map((s: any) => ({ text: s.content, at: s.created_at, id: s.id, url: s.url })), list.length >= 40 || /rel="next"/.test(meta.link || ''));
       }
       case 'bluesky': {
         const r = await getJSON(`${BSKY_APPVIEW}/app.bsky.feed.getAuthorFeed?actor=${encodeURIComponent(a.internalId)}&limit=50&filter=posts_no_replies`);
-        return found((r.feed || []).map((f: any) => ({ text: f.post?.record?.text, at: f.post?.record?.createdAt, id: f.post?.uri, url: `https://bsky.app/profile/${a.internalId}/post/${String(f.post?.uri).split('/').pop()}` })), !!r.cursor);
+        // Only the account's own posts: no reposts of other people's.
+        const own = (r.feed || []).filter((f: any) => !f.reason && f.post?.author?.did === a.internalId);
+        return found(own.map((f: any) => ({ text: f.post?.record?.text, at: f.post?.indexedAt || f.post?.record?.createdAt, id: f.post?.uri, url: `https://bsky.app/profile/${a.internalId}/post/${String(f.post?.uri).split('/').pop()}` })), !!r.cursor);
       }
       case 'facebook': {
         const r = await getJSON(`${GRAPH}/${encodeURIComponent(a.internalId)}/posts?fields=message,created_time,permalink_url&since=${Math.floor(from / 1000) - 60}&limit=50&access_token=${encodeURIComponent(token)}`);

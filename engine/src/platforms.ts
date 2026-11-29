@@ -105,15 +105,17 @@ export function blueskyService(value?: string): string | null {
 // creates go through fetch and are.
 
 /** `limited`: publishing writes refused for rate limiting (seen here even when a client library wraps the error). */
-export type Sent = { requests: number; publishWrites: number; okPublishWrites: number; doubtfulWrites: number; limited: number; retryAfterMs?: number };
+/** `refusedWrites`: publishing writes the platform answered with another 4xx. */
+export type Sent = { requests: number; publishWrites: number; okPublishWrites: number; doubtfulWrites: number; refusedWrites: number; limited: number; retryAfterMs?: number };
 const sent = new AsyncLocalStorage<Sent>();
 
-export const newSent = (): Sent => ({ requests: 0, publishWrites: 0, okPublishWrites: 0, doubtfulWrites: 0, limited: 0 });
+export const newSent = (): Sent => ({ requests: 0, publishWrites: 0, okPublishWrites: 0, doubtfulWrites: 0, refusedWrites: 0, limited: 0 });
 export const diffSent = (now: Sent, before: Sent): Sent => ({
   requests: now.requests - before.requests,
   publishWrites: now.publishWrites - before.publishWrites,
   okPublishWrites: now.okPublishWrites - before.okPublishWrites,
   doubtfulWrites: now.doubtfulWrites - before.doubtfulWrites,
+  refusedWrites: now.refusedWrites - before.refusedWrites,
   limited: now.limited - before.limited,
   retryAfterMs: now.retryAfterMs,
 });
@@ -184,6 +186,13 @@ export class RateLimited extends Error {
   }
 }
 
+/** Retry-After as seconds or an HTTP date, capped at a day. */
+export function retryAfter(v: string | null): number | undefined {
+  if (!v) return undefined;
+  const ms = /^\d+$/.test(v.trim()) ? Number(v) * 1000 : Date.parse(v) - Date.now();
+  return Number.isFinite(ms) && ms > 0 ? Math.min(ms, 86400_000) : undefined;
+}
+
 const RATE_LIMIT_TEXT = /rate.?limit|too many requests|request limit reached/i;
 const innerFetch = globalThis.fetch;
 globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -196,7 +205,9 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   const publishing = !!s && write && !harmlessWrite(method, u, meta ? await req.clone().text().catch(() => '') : '');
   if (s) s.requests++;
   if (s && publishing) {
-    if (s.doubtfulWrites > 0) throw new HeldBack();
+    // After any publishing write that did not go through cleanly, Postiz may retry it (its helper retries
+    // on some 4xx bodies too) or try a fallback create: neither is sent.
+    if (s.doubtfulWrites > 0 || s.refusedWrites > 0 || s.limited > 0) throw new HeldBack();
     s.publishWrites++;
   }
   let res: Response;
@@ -212,12 +223,12 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       throw new Ambiguous(res.status);
     }
     if (res.status === 429 || (res.status >= 400 && RATE_LIMIT_TEXT.test(await res.clone().text().catch(() => '')))) {
-      const after = Number(res.headers.get('retry-after'));
       s.limited++;
-      s.retryAfterMs = after > 0 ? Math.min(after, 86400) * 1000 : undefined;
+      s.retryAfterMs = retryAfter(res.headers.get('retry-after'));
       throw new RateLimited(res.status, s.retryAfterMs);
     }
     if (res.status < 300) s.okPublishWrites++;
+    else s.refusedWrites++;
   }
   return res;
 };
@@ -233,7 +244,7 @@ async function redirectSafely(req: Request, write: boolean): Promise<Response> {
   if (req.redirect !== 'follow') return innerFetch(req);
   if (write) return innerFetch(new Request(req, { redirect: 'manual' }));
   const credentialed = (r: Request) =>
-    r.headers.has('authorization') || r.headers.has('cookie') || /[?&](access_token|oauth_token|token|key)=/i.test(r.url);
+    r.headers.has('authorization') || r.headers.has('cookie') || /[?&](access_token|oauth_token|oauth_verifier|token|key|code|client_secret|fb_exchange_token|refresh_token|password)=/i.test(r.url);
   if (!credentialed(req)) return innerFetch(req);
   let current = req;
   for (let hop = 0; hop < 5; hop++) {

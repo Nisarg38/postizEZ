@@ -60,7 +60,7 @@ export async function fetchHook(req: Request): Promise<Request> {
     const text = await req.clone().text();
     try {
       const body = JSON.parse(text);
-      return new Request(req.url, { method: req.method, headers: req.headers, body: JSON.stringify({ ...body, place: String(s.place) }) });
+      return new Request(req.url, { method: req.method, headers: req.headers, redirect: req.redirect, signal: req.signal, body: JSON.stringify({ ...body, place: String(s.place) }) });
     } catch {
       return req; // not JSON: leave Postiz's request as it is
     }

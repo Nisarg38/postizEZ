@@ -16,7 +16,7 @@ It is not the self-host edition. It has no queue, cron, dashboard, MCP server or
 
 - **Stateless.** `engine/wrangler.jsonc` has no R2, KV, D1, Durable Object or Queue bindings, and no cron (`test/engine.test.mjs` fails if one is added). Channel tokens and media URLs arrive with each call. State that has to last between calls (a connect in progress, a publish the platform is still processing) is **sealed** and handed back to the caller.
 - **Not public.** `workers_dev: false`, `preview_urls: false`, no routes, and `fetch()` answers 404 to everything. Only a Worker with a service binding to the `Engine` entrypoint can call it.
-- **No retries, no re-posts.** Each call makes one attempt. The result says what is safe to do next (see [Publish results](#publish-results)). Postiz's request helper retries a request when the platform answers 429 or 500. In the engine, a publishing request that gets a 5xx, a 408, a redirect or no answer is stopped right there: the call ends `unclear`, and no further publishing request goes out. A 429, or a 4xx that says it is a rate limit, is stopped the same way, and the call ends `retry` (or `pending` if part of the post is already live). Postiz's retry loop therefore never resends a create. Logins, token exchanges and media uploads keep Postiz's own retries.
+- **No retries, no re-posts.** Each call makes one attempt. The result says what is safe to do next (see [Publish results](#publish-results)). Postiz's request helper retries a request when the platform answers 429 or 500. In the engine, a publishing request that gets a 5xx, a 408, a redirect or no answer is stopped right there: the call ends `unclear`, and no further publishing request goes out. A 429, or a 4xx that says it is a rate limit, is stopped the same way, and the call ends `retry` (or `pending` if part of the post is already live). After any publishing write that did not go through cleanly, no further publishing write is sent in that call. Postiz also retries some 4xx answers, and some providers try a fallback create; when either is held back, the result is `unclear`. Postiz's retry loop therefore never resends a create. Logins, token exchanges and media uploads keep Postiz's own retries.
 - **Quiet logs.** One line per call: `engine <method> <platform> <outcome>`. No tokens, post text or account ids. Vendored code's own `console` output is silenced in the engine.
 
 ### Sealed state
@@ -43,7 +43,7 @@ The types are in [`engine/src/types.ts`](../engine/src/types.ts); copy them into
 | `validate({ platform, post })` | Checks a post against Postiz's rules for that platform: length (X counts links as 23), media count and types, settings. Offline. |
 | `publish({ channel, post })` | One publish attempt. Returns a `PublishResult`. |
 | `continuePublish({ channel, pending })` | Carries on a `pending` publish. Returns a `PublishResult`. |
-| `checkStatus({ channel, externalId?, text?, since? })` | After an `unclear` result: is the post live? By `externalId`, or by matching `text` (links ignored) among the channel's latest posts since `since` (at most 7 days back). By text, the answer is `unknown` unless the platform's results reach back past `since`. Within that range, one match is `live`, none is `missing`, and several are `unknown`. Read-only. |
+| `checkStatus({ channel, externalId?, text?, since? })` | After an `unclear` result: is the post live? By `externalId`, or by matching `text` (links ignored) among the channel's latest posts since `since` (at most 7 days back). By text, the answer is `unknown` unless the platform's results reach back past `since`. Within that range, one match is `live`, none is `missing`, and several are `unknown`. Mastodon's `Link: rel="next"` counts as "more posts exist". Bluesky reposts are ignored, so only the account's own posts count. Read-only. |
 | `refreshToken({ channel })` | The platform's token refresh. Returns the new `ChannelTokens`. |
 | `connectStart({ platform, redirectUri })` | First step of connecting a channel. |
 | `connectStep({ platform, redirectUri, context, answer })` | The next step, given the answer to the previous one. |
@@ -119,7 +119,7 @@ Mastodon: the engine registers an app on the person's server during the first st
 Redirect rules, for every request the engine makes:
 
 - Writes never follow a redirect. On a publishing write, a redirect makes the result `unclear`.
-- Reads that carry credentials (an `Authorization` or `Cookie` header, or a token in the URL) follow redirects only within the same origin. A server cannot bounce a token to another host.
+- Reads that carry credentials (an `Authorization` or `Cookie` header, or a token, code or client secret in the URL, as in Meta's token exchanges) follow redirects only within the same origin. A server cannot bounce a token to another host.
 - Other reads, such as media files on a CDN, follow redirects as usual.
 
 Postiz reads the redirect base from `process.env.FRONTEND_URL`. The engine sets it in the same synchronous turn in which it calls the provider. Every provider reads it before its first `await`, so interleaved connects for different callers each get their own base. A test runs interleaved connects to keep this true across Postiz updates.

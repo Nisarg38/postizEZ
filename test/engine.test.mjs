@@ -648,12 +648,19 @@ test('a rate-limited create is sent once and reported as retry', async () => {
 });
 
 test('a Facebook Reel that finished is never offered for "publish again"', async () => {
-  const fb = { platform: 'facebook', externalId: 'p1', tokens: { accessToken: 'page' } };
-  route(/POST https:\/\/graph\.facebook\.com\/v[\d.]+\/p1\/video_reels/, (r) => (form(r.body).upload_phase === 'start' ? json({ video_id: 'v1', upload_url: 'https://rupload.facebook.com/video-upload/v25.0/v1' }) : json({ success: true })));
+  const fb = { platform: 'facebook', externalId: '1234567', tokens: { accessToken: 'page' } };
+  route(/POST https:\/\/graph\.facebook\.com\/v[\d.]+\/1234567\/video_reels/, (r) => (form(r.body).upload_phase === 'start' ? json({ video_id: '7654321', upload_url: 'https://rupload.facebook.com/video-upload/v25.0/7654321' }) : json({ success: true })));
   route(/POST https:\/\/rupload\.facebook\.com\//, () => json({ success: true }));
-  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/v1\?/, () => json({ error: { message: '(#4) Application request limit reached', code: 4 } }, 400));
-  const r = await engine().publish({ channel: fb, post: { text: 'reel', media: [{ url: 'https://cdn.example.com/v.mp4', type: 'video' }] } });
+  let reads = 0;
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/7654321\?/, () => (++reads === 1
+    ? json({ error: { message: '(#4) Application request limit reached', code: 4 } }, 400)
+    : json({ status: { video_status: 'ready', processing_phase: { status: 'complete' }, publishing_phase: { status: 'complete' } }, published: true })));
+  const e = engine();
+  const r = await e.publish({ channel: fb, post: { text: 'reel', media: [{ url: 'https://cdn.example.com/v.mp4', type: 'video' }] } });
   assert.equal(r.status, 'pending', JSON.stringify(r));
+  const done = await e.continuePublish({ channel: fb, pending: r.pending });
+  assert.equal(done.status, 'published');
+  assert.equal(done.externalId, '7654321');
   assert.equal(requests.filter((q) => /video_reels/.test(q.url) && form(q.body).upload_phase === 'finish').length, 1);
 });
 
@@ -695,4 +702,54 @@ test('Instagram 2207051 on media_publish ("blocked", yet sometimes live) is uncl
   const r = await engine().publish({ channel: ig, post: { text: 'pic', media: [{ url: 'https://cdn.example.com/a.jpg', type: 'image' }] } });
   assert.ok(requests.some((q) => /media_publish/.test(q.url)), JSON.stringify(requests.map((q) => q.url)));
   assert.equal(r.status, 'unclear', JSON.stringify(r));
+});
+
+test('a refused create that Postiz would retry is sent once, and is unclear', async () => {
+  const ig = { platform: 'instagram', externalId: '1789', tokens: { accessToken: 'ig-page___user' } };
+  route(/POST https:\/\/graph\.facebook\.com\/v[\d.]+\/1789\/media\?/, () => json({ id: '555' }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/555\?/, () => json({ id: '555', status_code: 'FINISHED' }));
+  route(/POST https:\/\/graph\.facebook\.com\/v[\d.]+\/1789\/media_publish/, () => json({ error: { message: 'An unknown error occurred', code: 1 } }, 400));
+  const r = await engine().publish({ channel: ig, post: { text: 'pic', media: [{ url: 'https://cdn.example.com/a.jpg', type: 'image' }] } });
+  assert.equal(requests.filter((q) => /media_publish/.test(q.url)).length, 1);
+  assert.equal(r.status, 'unclear', JSON.stringify(r));
+});
+
+test('a Facebook post with a place keeps the no-redirect rule for its create', async () => {
+  const fb = { platform: 'facebook', externalId: '1234567', tokens: { accessToken: 'page' } };
+  route(/POST https:\/\/graph\.facebook\.com\/v[\d.]+\/1234567\/feed/, () => new Response(null, { status: 307, headers: { location: 'https://graph.facebook.com/v25.0/1234567/feed?again=1' } }));
+  const r = await engine().publish({ channel: fb, post: { text: 'here', settings: { place: '110843418940484' } } });
+  const feeds = requests.filter((q) => /\/feed/.test(q.url));
+  assert.equal(feeds.length, 1);
+  assert.match(feeds[0].body, /110843418940484/, 'the place was added');
+  assert.equal(r.status, 'unclear');
+});
+
+test('checkStatus by text: a short Mastodon page with a next link, and Bluesky reposts', async () => {
+  const now = new Date().toISOString();
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses/, () => new Response(JSON.stringify([{ id: '1', content: '<p>other</p>', created_at: now }]), {
+    headers: { 'content-type': 'application/json', link: '<https://social.example.org/api/v1/accounts/1099/statuses?max_id=1>; rel="next"' },
+  }));
+  assert.equal((await engine().checkStatus({ channel: masto, text: 'Hello', since: Date.now() - 60_000 })).status, 'unknown');
+
+  route(/GET https:\/\/public\.api\.bsky\.app\/xrpc\/app\.bsky\.feed\.getAuthorFeed/, () => json({
+    feed: [{ post: { uri: 'at://did:plc:other/app.bsky.feed.post/1', author: { did: 'did:plc:other' }, record: { text: 'Hello', createdAt: now }, indexedAt: now }, reason: { $type: 'app.bsky.feed.defs#reasonRepost' } }],
+  }));
+  assert.deepEqual(await engine().checkStatus({ channel: bsky, text: 'Hello', since: Date.now() - 60_000 }), { status: 'missing' });
+});
+
+test('Meta token exchanges do not follow a redirect to another host', async () => {
+  const e = engine();
+  const start = await e.connectStart({ platform: 'facebook', redirectUri: redirect('facebook') });
+  const q = query(start.step.url);
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/oauth\/access_token/, () => new Response(null, { status: 302, headers: { location: 'https://evil.example.net/grab' } }));
+  route(/evil\.example\.net/, () => json({ access_token: 'stolen' }));
+  await assert.rejects(e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: start.context, answer: { code: 'c', state: q.state } }));
+  assert.equal(requests.filter((r) => /evil/.test(r.url)).length, 0);
+});
+
+test('Retry-After as an HTTP date', async () => {
+  route(/POST https:\/\/social\.example\.org\/api\/v1\/statuses/, () => new Response('{}', { status: 429, headers: { 'retry-after': new Date(Date.now() + 300_000).toUTCString() } }));
+  const r = await engine().publish({ channel: masto, post: { text: 'hi' } });
+  assert.equal(r.status, 'retry');
+  assert.ok(r.retryAfterMs > 290_000 && r.retryAfterMs <= 300_000, String(r.retryAfterMs));
 });

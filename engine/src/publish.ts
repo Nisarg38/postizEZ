@@ -138,7 +138,12 @@ export function classify(platform: string, err: any, sent: Sent): PublishResult 
   if (/may (have )?already (been )?publish|may already be live|check your (account|page) before posting again/i.test(text)) return { status: 'unclear', error: text };
   // Postiz: Instagram sometimes answers media_publish with 2207051 and publishes anyway.
   if (platform === 'instagram' && /2207051|Instagram blocked your request/.test(text)) return { status: 'unclear', error: text };
-  if (err instanceof HeldBack || err instanceof Ambiguous || sent.doubtfulWrites > 0 || sent.okPublishWrites > 0) return { status: 'unclear', error: text };
+  if (err instanceof HeldBack) {
+    // A write was refused and the provider wanted to send another (a retry or a fallback). Being refused, the
+    // first did not post, but Postiz retries only answers it is unsure of: the post may be live.
+    return { status: 'unclear', error: `${text}; check before posting again` };
+  }
+  if (err instanceof Ambiguous || sent.doubtfulWrites > 0 || sent.okPublishWrites > 0) return { status: 'unclear', error: text };
   if (err instanceof RateLimited || sent.limited > 0) return { status: 'retry', reason: 'rate_limit', retryAfterMs: sent.retryAfterMs ?? RATE_LIMIT_AFTER_MS };
   if (err instanceof RefreshToken) return { status: 'failed', error: text || `${platform} rejected the token`, code: 'refresh_token' };
   if (err instanceof Disconnect) return { status: 'failed', error: text || `${platform} disconnected this channel`, code: 'disconnected' };
