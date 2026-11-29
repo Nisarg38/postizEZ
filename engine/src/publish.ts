@@ -4,7 +4,7 @@ import { BadBody, Disconnect, PublishedWithError, RefreshToken, type PendingChec
 import { checkPendingOnce, errText, rateLimited, startPublish, transient, type PublishAccount, type PublishPost } from '../../src/platforms/publish';
 import { withDefaults } from '../../src/platforms';
 import { EngineError, redact } from './errors';
-import { HeldBack, accountOf, diffSent, providerFor, tracked, type Sent } from './platforms';
+import { Ambiguous, HeldBack, RateLimited, accountOf, diffSent, providerFor, tracked, type Sent } from './platforms';
 import { seal, unseal } from './seal';
 import type { ChannelRef, ChannelTokens, EnginePost, PublishResult } from './types';
 
@@ -23,8 +23,8 @@ type Pending = { pendingData: unknown; wrote?: boolean };
 export function postOf(platform: string, post: EnginePost): PublishPost {
   if (!post || typeof post !== 'object' || typeof post.text !== 'string') throw new EngineError('invalid', 'post needs text (a string)');
   const st = (post.settings || {}) as Record<string, unknown>;
-  if (platform === 'x' && st.post_type === 'article' && st.article_status === 'draft') {
-    throw new EngineError('invalid', 'X article drafts are not published posts; the engine only publishes');
+  if (platform === 'x' && st.post_type === 'article' && st.article_status !== 'published') {
+    throw new EngineError('invalid', 'X articles need settings.article_status "published"; drafts are not published posts');
   }
   const media = (post.media || []).map((m) => {
     if (!m || typeof m.url !== 'string' || !/^https:\/\//i.test(m.url)) throw new EngineError('invalid', 'every media item needs an https url');
@@ -39,7 +39,11 @@ export function postOf(platform: string, post: EnginePost): PublishPost {
 }
 
 /** A pending blob belongs to one channel on one server: it cannot be replayed against another. */
-const binding = (ch: ChannelRef) => `${ch.platform}|${ch.externalId}|${ch.tokens?.extra?.instance || ch.tokens?.extra?.service || ''}`;
+const binding = (ch: ChannelRef) => {
+  const a = accountOf(ch);
+  const d = a.customInstanceDetails ? JSON.parse(a.customInstanceDetails) : {};
+  return JSON.stringify([a.platform, ch.externalId, d.instanceUrl || d.service || '']);
+};
 
 export async function publish(env: Env, channel: ChannelRef, post: EnginePost): Promise<PublishResult> {
   const a = accountOf(channel);
@@ -80,7 +84,8 @@ async function settle(
 ): Promise<PublishResult> {
   if (res.status !== 'pending') return published(res.postId, res.releaseURL, o.note);
   let data = res.pendingData;
-  let wrote = !!o.wrote;
+  // A publishing write in the first step already went through (e.g. a Facebook Reel's finish): part is live.
+  let wrote = !!o.wrote || sent.okPublishWrites > 0;
   const later = async (retryAfterMs = CHECK_AFTER_MS): Promise<PublishResult> => ({
     status: 'pending',
     pending: await seal(env.ENGINE_SECRET, 'pending', binding(channel), { pendingData: data, ...(wrote ? { wrote } : {}) } satisfies Pending, PENDING_TTL_MS),
@@ -131,7 +136,10 @@ export function classify(platform: string, err: any, sent: Sent): PublishResult 
   if (err instanceof EngineError) return { status: 'failed', error: err.message, code: 'invalid' };
   if (err instanceof PublishedWithError) return published(err.releaseId, err.releaseURL, text);
   if (/may (have )?already (been )?publish|may already be live|check your (account|page) before posting again/i.test(text)) return { status: 'unclear', error: text };
-  if (err instanceof HeldBack || sent.doubtfulWrites > 0 || sent.okPublishWrites > 0) return { status: 'unclear', error: text };
+  // Postiz: Instagram sometimes answers media_publish with 2207051 and publishes anyway.
+  if (platform === 'instagram' && /2207051|Instagram blocked your request/.test(text)) return { status: 'unclear', error: text };
+  if (err instanceof HeldBack || err instanceof Ambiguous || sent.doubtfulWrites > 0 || sent.okPublishWrites > 0) return { status: 'unclear', error: text };
+  if (err instanceof RateLimited || sent.limited > 0) return { status: 'retry', reason: 'rate_limit', retryAfterMs: sent.retryAfterMs ?? RATE_LIMIT_AFTER_MS };
   if (err instanceof RefreshToken) return { status: 'failed', error: text || `${platform} rejected the token`, code: 'refresh_token' };
   if (err instanceof Disconnect) return { status: 'failed', error: text || `${platform} disconnected this channel`, code: 'disconnected' };
   if (rateLimited(err, text)) return { status: 'retry', reason: 'rate_limit', retryAfterMs: RATE_LIMIT_AFTER_MS };

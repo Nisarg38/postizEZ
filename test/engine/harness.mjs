@@ -37,8 +37,15 @@ async function answer(req) {
   requests.push(entry);
   const r = routes.find((x) => x.pattern.test(`${req.method} ${req.url}`));
   if (!r) return new Response(JSON.stringify({ error: `no test route for ${req.method} ${req.url}` }), { status: 599 });
-  const out = await r.reply(entry, req);
-  return out instanceof Response ? out : Response.json(out);
+  const raw = await r.reply(entry, req);
+  const out = raw instanceof Response ? raw : Response.json(raw);
+  // Like fetch: follow redirects unless the request said "manual".
+  const location = out.status >= 300 && out.status < 400 ? out.headers.get('location') : null;
+  if (location && req.redirect === 'follow') {
+    const keep = out.status === 307 || out.status === 308;
+    return answer(new Request(new URL(location, req.url), { method: keep ? req.method : 'GET', headers: req.headers, body: keep && body ? body : undefined }));
+  }
+  return out;
 }
 
 globalThis.fetch = (input, init) => answer(new Request(input, init));

@@ -608,3 +608,91 @@ test('a Meta login with many pages still fits in the sealed context', async () =
   const again = await e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: choose.context, answer: { choice: 'nope' } });
   assert.equal(again.step.kind, 'choose', 'the context it issued is accepted back');
 });
+
+test('redirects: same-origin credentialed reads follow, media reads follow anywhere, writes never', async () => {
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/78/, () => new Response(null, { status: 301, headers: { location: '/api/v1/statuses/79' } }));
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/79/, () => json({ id: '79', url: 'u79' }));
+  assert.deepEqual(await engine().checkStatus({ channel: masto, externalId: '78' }), { status: 'live', url: 'u79' });
+
+  reset();
+  route(/GET https:\/\/cdn\.example\.com\/a\.png/, () => new Response(null, { status: 302, headers: { location: 'https://files.example.net/a.png' } }));
+  route(/GET https:\/\/files\.example\.net\/a\.png/, () => new Response(new Uint8Array(4), { headers: { 'content-type': 'image/png', 'content-length': '4' } }));
+  route(/POST https:\/\/social\.example\.org\/api\/v1\/media/, () => json({ id: 'm9' }));
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/media\/m9/, () => json({ id: 'm9' }));
+  route(/POST https:\/\/social\.example\.org\/api\/v1\/statuses/, () => new Response(null, { status: 307, headers: { location: 'https://evil.example.net/statuses' } }));
+  route(/evil\.example\.net/, () => json({ id: 'x' }));
+  const r = await engine().publish({ channel: masto, post: { text: 'img', media: [{ url: 'https://cdn.example.com/a.png', type: 'image' }] } });
+  assert.ok(requests.some((q) => /files\.example\.net/.test(q.url)), 'the media file was fetched from its CDN');
+  assert.equal(requests.filter((q) => /evil/.test(q.url)).length, 0);
+  assert.equal(r.status, 'unclear', 'a redirected create may have landed');
+});
+
+test('a server name containing "upload" gets no exemption', async () => {
+  const up = { ...masto, externalId: '1@upload.example.social', tokens: { accessToken: 't', extra: { instance: 'https://upload.example.social' } } };
+  let creates = 0;
+  route(/POST https:\/\/upload\.example\.social\/api\/v1\/statuses/, () => (++creates === 1 ? json({}, 500) : json({ id: 'dup' })));
+  const r = await engine().publish({ channel: up, post: { text: 'hi' } });
+  assert.equal(creates, 1);
+  assert.equal(r.status, 'unclear');
+});
+
+test('a rate-limited create is sent once and reported as retry', async () => {
+  let creates = 0;
+  route(/POST https:\/\/social\.example\.org\/api\/v1\/statuses/, () => {
+    creates++;
+    return new Response(JSON.stringify({ error: 'Too many requests' }), { status: 429, headers: { 'retry-after': '120' } });
+  });
+  const r = await engine().publish({ channel: masto, post: { text: 'hi' } });
+  assert.equal(creates, 1);
+  assert.deepEqual(r, { status: 'retry', reason: 'rate_limit', retryAfterMs: 120_000 });
+});
+
+test('a Facebook Reel that finished is never offered for "publish again"', async () => {
+  const fb = { platform: 'facebook', externalId: 'p1', tokens: { accessToken: 'page' } };
+  route(/POST https:\/\/graph\.facebook\.com\/v[\d.]+\/p1\/video_reels/, (r) => (form(r.body).upload_phase === 'start' ? json({ video_id: 'v1', upload_url: 'https://rupload.facebook.com/video-upload/v25.0/v1' }) : json({ success: true })));
+  route(/POST https:\/\/rupload\.facebook\.com\//, () => json({ success: true }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/v1\?/, () => json({ error: { message: '(#4) Application request limit reached', code: 4 } }, 400));
+  const r = await engine().publish({ channel: fb, post: { text: 'reel', media: [{ url: 'https://cdn.example.com/v.mp4', type: 'video' }] } });
+  assert.equal(r.status, 'pending', JSON.stringify(r));
+  assert.equal(requests.filter((q) => /video_reels/.test(q.url) && form(q.body).upload_phase === 'finish').length, 1);
+});
+
+test('X articles must be published, not drafts', async () => {
+  const x = { platform: 'x', externalId: '42', tokens: { accessToken: 'a:b' } };
+  const r = await engine().publish({ channel: x, post: { text: '<p>A</p>', settings: { post_type: 'article', title: 't' } } });
+  assert.equal(r.code, 'invalid');
+  assert.equal(requests.length, 0);
+});
+
+test('checkStatus by text: one match on a partial page is unknown', async () => {
+  const now = new Date().toISOString();
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses/, () => json([
+    { id: '1', content: '<p>Only once</p>', created_at: now },
+    ...Array.from({ length: 39 }, (_, i) => ({ id: `x${i}`, content: `<p>other ${i}</p>`, created_at: now })),
+  ]));
+  assert.equal((await engine().checkStatus({ channel: masto, text: 'Only once', since: Date.now() - 60_000 })).status, 'unknown');
+});
+
+test('Mastodon connects for different callers interleave without mixing up their redirects', async () => {
+  const e = engine();
+  const bases = ['https://one.example.com', 'https://two.example.com'];
+  const starts = await Promise.all(bases.map((b) => e.connectStart({ platform: 'mastodon', redirectUri: `${b}/integrations/social/mastodon` })));
+  route(/POST https:\/\/social\.example\.org\/api\/v1\/apps/, async (r) => {
+    const first = form(r.body).redirect_uris.includes('one');
+    await new Promise((ok) => setTimeout(ok, first ? 30 : 0));
+    return json({ client_id: first ? 'c1' : 'c2', client_secret: 's' });
+  });
+  const redirs = await Promise.all(starts.map((s, i) =>
+    e.connectStep({ platform: 'mastodon', redirectUri: `${bases[i]}/integrations/social/mastodon`, context: s.context, answer: { instance: 'social.example.org' } })));
+  redirs.forEach((r, i) => assert.equal(query(r.step.url).redirect_uri, `${bases[i]}/integrations/social/mastodon`));
+});
+
+test('Instagram 2207051 on media_publish ("blocked", yet sometimes live) is unclear', async () => {
+  const ig = { platform: 'instagram', externalId: '1789', tokens: { accessToken: 'ig-page___user' } };
+  route(/POST https:\/\/graph\.facebook\.com\/v[\d.]+\/1789\/media\?/, () => json({ id: '555' }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/555\?/, () => json({ id: '555', status_code: 'FINISHED', status: 'Finished' }));
+  route(/POST https:\/\/graph\.facebook\.com\/v[\d.]+\/1789\/media_publish/, () => json({ error: { message: 'Action is blocked', code: 9, error_subcode: 2207051 } }, 400));
+  const r = await engine().publish({ channel: ig, post: { text: 'pic', media: [{ url: 'https://cdn.example.com/a.jpg', type: 'image' }] } });
+  assert.ok(requests.some((q) => /media_publish/.test(q.url)), JSON.stringify(requests.map((q) => q.url)));
+  assert.equal(r.status, 'unclear', JSON.stringify(r));
+});

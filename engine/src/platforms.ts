@@ -104,15 +104,18 @@ export function blueskyService(value?: string): string | null {
 // (twitter-api-v2, used by Postiz for X media uploads) are not seen; X's
 // creates go through fetch and are.
 
-export type Sent = { requests: number; publishWrites: number; okPublishWrites: number; doubtfulWrites: number };
+/** `limited`: publishing writes refused for rate limiting (seen here even when a client library wraps the error). */
+export type Sent = { requests: number; publishWrites: number; okPublishWrites: number; doubtfulWrites: number; limited: number; retryAfterMs?: number };
 const sent = new AsyncLocalStorage<Sent>();
 
-export const newSent = (): Sent => ({ requests: 0, publishWrites: 0, okPublishWrites: 0, doubtfulWrites: 0 });
+export const newSent = (): Sent => ({ requests: 0, publishWrites: 0, okPublishWrites: 0, doubtfulWrites: 0, limited: 0 });
 export const diffSent = (now: Sent, before: Sent): Sent => ({
   requests: now.requests - before.requests,
   publishWrites: now.publishWrites - before.publishWrites,
   okPublishWrites: now.okPublishWrites - before.okPublishWrites,
   doubtfulWrites: now.doubtfulWrites - before.doubtfulWrites,
+  limited: now.limited - before.limited,
+  retryAfterMs: now.retryAfterMs,
 });
 
 export const tracked = <T>(fn: (s: Sent) => Promise<T>) => {
@@ -120,66 +123,126 @@ export const tracked = <T>(fn: (s: Sent) => Promise<T>) => {
   return sent.run(s, () => fn(s));
 };
 
-const HARMLESS_WRITE = [
-  /\/xrpc\/com\.atproto\.server\.(createSession|refreshSession|getServiceAuth)\b/, // Bluesky login
-  /\/xrpc\/com\.atproto\.repo\.uploadBlob\b/, /\/xrpc\/app\.bsky\.video\./, // Bluesky media
-  /\/oauth\/|\/oauth2\/|\/oauth\/v2\/accessToken/i, // token exchanges
-  /\/api\/v[12]\/media(\/|$|\?)/, // Mastodon media
-  /\/api\/v1\/apps$/, // Mastodon app registration
-  /upload(?!_phase=finish)/i, // X, LinkedIn and Facebook media uploads (a Facebook video "finish" publishes)
-];
-export const isPublishingWrite = (method: string, url: string) =>
-  !['GET', 'HEAD', 'OPTIONS'].includes(method) && !HARMLESS_WRITE.some((re) => re.test(url));
+/**
+ * Writes that cannot make anything visible: logins, token exchanges, media
+ * uploads, unpublished photos and Instagram containers (invisible until
+ * media_publish). Matched on the parsed host and path (and the documented
+ * phase/action parameters), never on free text. Anything else counts as
+ * publishing.
+ */
+export function harmlessWrite(method: string, u: URL, body: string): boolean {
+  const { hostname: host, pathname: path, searchParams: q } = u;
+  // Bluesky (any server): login, image upload; video upload service
+  if (/^\/xrpc\/com\.atproto\.(server\.(createSession|refreshSession|getServiceAuth)|repo\.uploadBlob)$/.test(path)) return true;
+  if (host === 'video.bsky.app' && path === '/xrpc/app.bsky.video.uploadVideo') return true;
+  // Mastodon (any server): token exchange, app registration, media upload
+  if (path === '/oauth/token' || path === '/api/v1/apps' || /^\/api\/v[12]\/media$/.test(path)) return true;
+  // X: OAuth and media upload
+  if (['api.x.com', 'api.twitter.com', 'upload.twitter.com'].includes(host)) {
+    if (/^\/oauth\/(request_token|access_token)$/.test(path) || /^\/2\/media\/upload(\/initialize|\/[\w-]+\/(append|finalize))?$/.test(path) || path === '/1.1/media/upload.json') return true;
+  }
+  // LinkedIn: token exchange, upload registration, and the upload URLs it hands out
+  if (host === 'www.linkedin.com' && path === '/oauth/v2/accessToken') return true;
+  if (host === 'api.linkedin.com' && /^\/rest\/(images|videos|documents)$/.test(path) && ['initializeUpload', 'finalizeUpload'].includes(q.get('action') || '')) return true;
+  if (/(^|\.)linkedin\.com$/.test(host) && method === 'PUT' && /^\/(dms-uploads|mediaUpload)\//.test(path)) return true;
+  // Meta
+  if (host === 'rupload.facebook.com') return true; // video bytes; publishing happens on "finish"
+  if (host === 'graph.facebook.com' || host === 'graph.instagram.com') {
+    const node = /^\/v[\d.]+\/\d+\/(\w+)$/.exec(path)?.[1];
+    if (node === 'media' && !q.get('creation_id')) return true; // Instagram container
+    if (node === 'video_stories' && q.get('upload_phase') === 'start') return true;
+    if (node === 'video_reels' && new URLSearchParams(body).get('upload_phase') === 'start') return true;
+    if (node === 'thumbnails') return true; // a Reel cover
+    if (node === 'photos') {
+      try {
+        if (String(JSON.parse(body).published) === 'false') return true; // an unpublished photo, attached later
+      } catch {}
+    }
+  }
+  return false;
+}
 
-/** Thrown instead of sending a publishing write after one got no clear answer: Postiz would retry it, which could post twice. */
+/** Thrown instead of sending a publishing write after one got no clear answer. */
 export class HeldBack extends Error {
   constructor() {
     super('a publishing request got no clear answer; the engine does not send another in the same call');
     this.name = 'HeldBack';
   }
 }
+/** A publishing write got a 5xx, a 408 or a redirect: it may have landed. Thrown so Postiz's helper cannot resend it. */
+export class Ambiguous extends Error {
+  constructor(status: number) {
+    super(`the platform answered HTTP ${status} to a publishing request; it may have gone through`);
+    this.name = 'Ambiguous';
+  }
+}
+/** A publishing write was refused for rate limiting. Thrown so Postiz's helper does not resend it on its own. */
+export class RateLimited extends Error {
+  constructor(status: number, public readonly retryAfterMs?: number) {
+    super(`the platform refused the request for rate limiting (HTTP ${status})`);
+    this.name = 'RateLimited';
+  }
+}
 
+const RATE_LIMIT_TEXT = /rate.?limit|too many requests|request limit reached/i;
 const innerFetch = globalThis.fetch;
 globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
-  const s = sent.getStore();
-  if (!s) return innerFetch(input, init);
   const req = new Request(input, init);
-  const publishing = isPublishingWrite(req.method.toUpperCase(), req.url);
-  s.requests++;
-  if (publishing) {
+  const s = sent.getStore();
+  const method = req.method.toUpperCase();
+  const write = !['GET', 'HEAD', 'OPTIONS'].includes(method);
+  const u = new URL(req.url);
+  const meta = u.hostname === 'graph.facebook.com' || u.hostname === 'graph.instagram.com';
+  const publishing = !!s && write && !harmlessWrite(method, u, meta ? await req.clone().text().catch(() => '') : '');
+  if (s) s.requests++;
+  if (s && publishing) {
     if (s.doubtfulWrites > 0) throw new HeldBack();
     s.publishWrites++;
   }
+  let res: Response;
   try {
-    const res = await sameOriginRedirects(req);
-    if (publishing) {
-      if (res.status >= 500 || res.status === 408) s.doubtfulWrites++;
-      else if (res.status < 300) s.okPublishWrites++;
-    }
-    return res;
+    res = await redirectSafely(req, write);
   } catch (err) {
-    if (publishing) s.doubtfulWrites++;
+    if (s && publishing) s.doubtfulWrites++;
     throw err;
   }
+  if (s && publishing) {
+    if (res.status >= 500 || res.status === 408 || (res.status >= 300 && res.status < 400)) {
+      s.doubtfulWrites++;
+      throw new Ambiguous(res.status);
+    }
+    if (res.status === 429 || (res.status >= 400 && RATE_LIMIT_TEXT.test(await res.clone().text().catch(() => '')))) {
+      const after = Number(res.headers.get('retry-after'));
+      s.limited++;
+      s.retryAfterMs = after > 0 ? Math.min(after, 86400) * 1000 : undefined;
+      throw new RateLimited(res.status, s.retryAfterMs);
+    }
+    if (res.status < 300) s.okPublishWrites++;
+  }
+  return res;
 };
 
 /**
- * Requests that carry credentials follow redirects only within the same
- * origin, so a server cannot bounce an Authorization header (or a token in the
- * URL) to another host.
+ * Redirects, for every request the engine makes:
+ *   - writes never follow one (their body and credentials stay where they were sent);
+ *   - reads that carry credentials (Authorization or Cookie header, a token in
+ *     the URL) follow only within the same origin;
+ *   - other reads (media files on a CDN) follow as usual.
  */
-async function sameOriginRedirects(req: Request): Promise<Response> {
-  const credentialed = req.headers.has('authorization') || /[?&](access_token|oauth_token)=/.test(req.url);
-  if (!credentialed || req.redirect !== 'follow') return innerFetch(req);
+async function redirectSafely(req: Request, write: boolean): Promise<Response> {
+  if (req.redirect !== 'follow') return innerFetch(req);
+  if (write) return innerFetch(new Request(req, { redirect: 'manual' }));
+  const credentialed = (r: Request) =>
+    r.headers.has('authorization') || r.headers.has('cookie') || /[?&](access_token|oauth_token|token|key)=/i.test(r.url);
+  if (!credentialed(req)) return innerFetch(req);
   let current = req;
   for (let hop = 0; hop < 5; hop++) {
     const res = await innerFetch(new Request(current, { redirect: 'manual' }));
     const location = res.status >= 300 && res.status < 400 ? res.headers.get('location') : null;
     if (!location) return res;
     const next = new URL(location, current.url);
-    if (next.origin !== new URL(current.url).origin) return res; // the provider sees the 3xx as an error
-    const keepBody = res.status === 307 || res.status === 308;
-    current = new Request(next, { method: keepBody ? current.method : current.method === 'HEAD' ? 'HEAD' : 'GET', headers: current.headers, body: keepBody ? current.body : undefined, redirect: 'manual' });
+    if (next.origin !== new URL(current.url).origin) return res; // the caller sees the 3xx as an error
+    current = new Request(next, { method: current.method, headers: current.headers, redirect: 'manual' });
   }
   throw new TypeError('too many redirects');
 }

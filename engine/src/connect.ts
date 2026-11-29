@@ -124,6 +124,7 @@ export async function connectStep(env: Env, platformIn: unknown, redirectUri: st
         const app = await (p as any).externalUrl(instanceUrl);
         if (!app?.client_id || !app?.client_secret) throw new Error('no client');
         const client: Client = { client_id: String(app.client_id), client_secret: String(app.client_secret), instanceUrl };
+        process.env.FRONTEND_URL = base; // again: another connect may have set it while this one awaited
         return { client, auth: await (p as any).generateAuthUrl(undefined, client) };
       }).catch(() => null);
       if (!started) return next(env, platform, redirectUri, instanceForm(`Could not register with ${host}. Check the address.`), ctx);
@@ -149,8 +150,10 @@ export async function connectStep(env: Env, platformIn: unknown, redirectUri: st
           clean({ id: String(pg.id), pageId: pg.pageId ? String(pg.pageId) : undefined, label: String(pg.name || pg.username || pg.id).slice(0, 100), picture: typeof pg.picture?.data?.url === 'string' && pg.picture.data.url.length <= 1000 ? pg.picture.data.url : undefined })
         );
         // Keep the sealed context small: drop pictures, then options, until it fits.
-        if (JSON.stringify(options).length > 30_000) options = options.map(({ picture: _, ...o }) => o);
-        while (JSON.stringify(options).length > 30_000) options = options.slice(0, Math.floor(options.length * 0.8));
+        const bytes = (o: unknown) => new TextEncoder().encode(JSON.stringify(o)).length;
+        const budget = 36_000 - bytes(auth.accessToken); // the sealed blob is base64 of this plus a little
+        if (bytes(options) > budget) options = options.map(({ picture: _, ...o }) => o);
+        while (options.length && bytes(options) > budget) options = options.slice(0, Math.floor(options.length * 0.8));
         return next(
           env, platform, redirectUri,
           { kind: 'choose', title: platform === 'instagram' ? 'Choose the Instagram account to post as' : 'Choose the Facebook Page to post as', options: options.map(({ pageId: _, ...o }) => o) },

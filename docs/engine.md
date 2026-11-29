@@ -16,7 +16,7 @@ It is not the self-host edition. It has no queue, cron, dashboard, MCP server or
 
 - **Stateless.** `engine/wrangler.jsonc` has no R2, KV, D1, Durable Object or Queue bindings, and no cron (`test/engine.test.mjs` fails if one is added). Channel tokens and media URLs arrive with each call. State that has to last between calls (a connect in progress, a publish the platform is still processing) is **sealed** and handed back to the caller.
 - **Not public.** `workers_dev: false`, `preview_urls: false`, no routes, and `fetch()` answers 404 to everything. Only a Worker with a service binding to the `Engine` entrypoint can call it.
-- **No retries, no re-posts.** Each call makes one attempt. The result says what is safe to do next (see [Publish results](#publish-results)). Postiz's request helper retries a request when the platform answers 429 or 500; in the engine, once a publishing request has had a 5xx or no answer, no further publishing request is sent in that call (the result is `unclear`), so that retry can never post twice. A 429 retry still happens: the platform refused the first one.
+- **No retries, no re-posts.** Each call makes one attempt. The result says what is safe to do next (see [Publish results](#publish-results)). Postiz's request helper retries a request when the platform answers 429 or 500. In the engine, a publishing request that gets a 5xx, a 408, a redirect or no answer is stopped right there: the call ends `unclear`, and no further publishing request goes out. A 429, or a 4xx that says it is a rate limit, is stopped the same way, and the call ends `retry` (or `pending` if part of the post is already live). Postiz's retry loop therefore never resends a create. Logins, token exchanges and media uploads keep Postiz's own retries.
 - **Quiet logs.** One line per call: `engine <method> <platform> <outcome>`. No tokens, post text or account ids. Vendored code's own `console` output is silenced in the engine.
 
 ### Sealed state
@@ -43,7 +43,7 @@ The types are in [`engine/src/types.ts`](../engine/src/types.ts); copy them into
 | `validate({ platform, post })` | Checks a post against Postiz's rules for that platform: length (X counts links as 23), media count and types, settings. Offline. |
 | `publish({ channel, post })` | One publish attempt. Returns a `PublishResult`. |
 | `continuePublish({ channel, pending })` | Carries on a `pending` publish. Returns a `PublishResult`. |
-| `checkStatus({ channel, externalId?, text?, since? })` | After an `unclear` result: is the post live? By `externalId`, or by matching `text` (links ignored) among the channel's latest posts since `since` (at most 7 days back). By text, `live` means exactly one match. Several matches, or a page of results that does not reach back to `since`, give `unknown`. Read-only. |
+| `checkStatus({ channel, externalId?, text?, since? })` | After an `unclear` result: is the post live? By `externalId`, or by matching `text` (links ignored) among the channel's latest posts since `since` (at most 7 days back). By text, the answer is `unknown` unless the platform's results reach back past `since`. Within that range, one match is `live`, none is `missing`, and several are `unknown`. Read-only. |
 | `refreshToken({ channel })` | The platform's token refresh. Returns the new `ChannelTokens`. |
 | `connectStart({ platform, redirectUri })` | First step of connecting a channel. |
 | `connectStep({ platform, redirectUri, context, answer })` | The next step, given the answer to the previous one. |
@@ -85,9 +85,19 @@ How Postiz's errors map, in this order:
 
 A failure after an earlier step already published part of the post (say, the first of two Facebook stories) is `unclear`, never `failed`. If that failure is a rate limit, the result is `pending` instead.
 
-To tell these cases apart, the engine counts each call's requests per provider step. A write counts as *publishing* unless it is clearly a login, a token exchange or a media upload, which stay invisible until a later create. Unknown writes count as publishing, which errs towards `unclear`. X's media uploads go through `node:https` and are not counted. They don't publish anything; X's creates go through `fetch` and are counted.
+To tell these cases apart, the engine counts each call's requests per provider step. A write counts as *publishing* unless it matches a known harmless endpoint, by parsed host and path (`harmlessWrite` in `engine/src/platforms.ts`). Harmless endpoints are:
 
-X article drafts (`post_type: article`, `article_status: draft`) are refused as `failed/invalid`: they would not be published posts.
+- logins and token exchanges
+- media uploads and LinkedIn's upload registration
+- unpublished Facebook photos
+- Instagram containers, which stay invisible until `media_publish`
+- a Facebook Reel's `start` and its cover
+
+Unknown writes count as publishing, which errs towards `unclear`. A publishing write that went through in the first step (for example a Facebook Reel's `finish`) marks the post as partly live, so a later failure is never `retry`. X's media uploads go through `node:https` and are not counted; they don't publish anything, and X's creates go through `fetch` and are counted.
+
+Instagram's `media_publish` error 2207051 ("action is blocked") sometimes comes with a successful publish. When Postiz's own probe can't confirm the post either way, the result is `unclear`.
+
+X articles (`post_type: article`) need `article_status: published`. Postiz creates a draft for anything else, which would not be a published post, so the engine refuses them as `failed/invalid`.
 
 ### Connecting
 
@@ -106,7 +116,11 @@ After a `redirect`, the platform sends the browser back to `redirectUri`; pass i
 
 Mastodon: the engine registers an app on the person's server during the first step. The server name must be a public host name (no IP addresses, ports or internal names). Workers cannot reach private networks in any case.
 
-Requests that carry credentials (an `Authorization` header, or a token in the URL) follow redirects only within the same origin. A server cannot bounce a token to another host.
+Redirect rules, for every request the engine makes:
+
+- Writes never follow a redirect. On a publishing write, a redirect makes the result `unclear`.
+- Reads that carry credentials (an `Authorization` or `Cookie` header, or a token in the URL) follow redirects only within the same origin. A server cannot bounce a token to another host.
+- Other reads, such as media files on a CDN, follow redirects as usual.
 
 Postiz reads the redirect base from `process.env.FRONTEND_URL`. The engine sets it in the same synchronous turn in which it calls the provider. Every provider reads it before its first `await`, so interleaved connects for different callers each get their own base. A test runs interleaved connects to keep this true across Postiz updates.
 

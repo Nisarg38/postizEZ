@@ -100,10 +100,11 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
     const found = (items: { text: string; at: string | number; id: string; url?: string }[], full: boolean): StatusResult => {
       const recent = items.filter((i) => Date.parse(String(i.at)) >= from - 60_000);
       const hits = recent.filter((i) => norm(i.text) === want);
-      if (hits.length === 1) return { status: 'live', externalId: hits[0].id, ...(hits[0].url ? { url: hits[0].url } : {}) };
       if (hits.length > 1) return { status: 'unknown', error: `${hits.length} posts match this text; check by externalId` };
-      const reachedSince = items.some((i) => Date.parse(String(i.at)) < from - 60_000);
-      return reachedSince || !full ? { status: 'missing' } : { status: 'unknown', error: 'the post may be older than the posts the platform returned' };
+      // Only a scan that covers everything since `since` can say "the only one" or "none".
+      const covered = !full || items.some((i) => Date.parse(String(i.at)) < from - 60_000);
+      if (!covered) return { status: 'unknown', error: 'the platform returned only part of the posts since then; check by externalId' };
+      return hits.length === 1 ? { status: 'live', externalId: hits[0].id, ...(hits[0].url ? { url: hits[0].url } : {}) } : { status: 'missing' };
     };
     switch (a.platform) {
       case 'mastodon': {
@@ -112,7 +113,7 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
       }
       case 'bluesky': {
         const r = await getJSON(`${BSKY_APPVIEW}/app.bsky.feed.getAuthorFeed?actor=${encodeURIComponent(a.internalId)}&limit=50&filter=posts_no_replies`);
-        return found((r.feed || []).map((f: any) => ({ text: f.post?.record?.text, at: f.post?.record?.createdAt, id: f.post?.uri, url: `https://bsky.app/profile/${a.internalId}/post/${String(f.post?.uri).split('/').pop()}` })), !!r.cursor && (r.feed || []).length >= 50);
+        return found((r.feed || []).map((f: any) => ({ text: f.post?.record?.text, at: f.post?.record?.createdAt, id: f.post?.uri, url: `https://bsky.app/profile/${a.internalId}/post/${String(f.post?.uri).split('/').pop()}` })), !!r.cursor);
       }
       case 'facebook': {
         const r = await getJSON(`${GRAPH}/${encodeURIComponent(a.internalId)}/posts?fields=message,created_time,permalink_url&since=${Math.floor(from / 1000) - 60}&limit=50&access_token=${encodeURIComponent(token)}`);
