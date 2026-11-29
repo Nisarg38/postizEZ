@@ -1298,7 +1298,7 @@ test('lists that can prove absence: strict JSON, no redirect, no error envelope,
 
 test('by text, a match counts only for a kind of post that is in the searched list', async () => {
   // The Page has a feed post with this caption; an unclear Story with the same caption is not proven live by it.
-  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1\/posts/, () => json({ data: [{ id: 'p1_3', message: 'Hello', created_time: new Date().toISOString() }] }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1\/posts/, () => json({ data: [{ id: 'p1_3', message: 'Hello', created_time: new Date().toISOString(), attachments: { data: [{ media_type: 'photo' }] } }] }));
   const fbAsk = (post) => engine().checkStatus({ channel: fb, since: since(), text: 'Hello', ...(post ? { post } : {}) });
   const img = [{ url: 'https://cdn.example.com/a.jpg', type: 'image' }];
   assert.equal((await fbAsk()).status, 'unknown', 'kind not given');
@@ -1407,7 +1407,7 @@ test('text lookups: malformed relations, impossible dates, video files, and the 
   assert.equal((await ask({ since: Date.now() + 5 * 60_000 })).status, 'live', 'a future since');
 
   // Postiz posts a file as a video when ".mp4" appears anywhere in its URL: such a post is not looked for in /posts.
-  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1\/posts/, () => json({ data: [{ id: 'p1_4', message: 'Hello', created_time: new Date().toISOString() }] }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1\/posts/, () => json({ data: [{ id: 'p1_4', message: 'Hello', created_time: new Date().toISOString(), attachments: { data: [{ media_type: 'photo' }] } }] }));
   const fbAsk = (media) => engine().checkStatus({ channel: fb, since: since(), post: { text: 'Hello', media, settings: { as_reel: false } } });
   assert.equal((await fbAsk([{ type: 'image', url: 'https://cdn.example.com/clip.mp4' }])).status, 'unknown', 'declared an image, but an .mp4');
   assert.equal((await fbAsk([{ type: 'image', url: 'https://cdn.example.com/download.jpg?file=clip.mp4&sig=abc' }])).status, 'unknown', '.mp4 in the query');
@@ -1498,4 +1498,42 @@ test('Bluesky: the write-server check signs in the way Postiz does (a leading @ 
   });
   route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.getRecord/, () => json({ error: 'RecordNotFound' }, 400));
   assert.deepEqual(await engine().checkStatus({ channel: at, externalId: 'at://did:plc:me/app.bsky.feed.post/3kq' }), { status: 'missing' });
+});
+
+// ── Fixes after the last review round ────────────────────────────────────────
+
+test('Facebook by id: live only when published', async () => {
+  const ask = (id) => engine().checkStatus({ channel: fb, externalId: id });
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1_20\?/, () => json({ id: 'p1_20', permalink_url: 'u20', is_published: false }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1_21\?/, () => json({ id: 'p1_21', permalink_url: 'u21', is_published: true }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/7001\?/, () => json({ id: '7001', published: false, status: { publishing_phase: { status: 'complete' } } }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/7002\?/, () => json({ id: '7002', published: true, status: { processing_phase: { status: 'in_progress' }, publishing_phase: { status: 'not_started' } } }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/7003\?/, () => json({ id: '7003', permalink_url: 'u7003', published: true, status: { publishing_phase: { status: 'complete' } } }));
+  assert.equal((await ask('p1_20')).status, 'unknown', 'an unpublished Page post');
+  assert.deepEqual(await ask('p1_21'), { status: 'live', url: 'u21' });
+  assert.equal((await ask('7001')).status, 'unknown', 'a draft Reel');
+  assert.equal((await ask('7002')).status, 'unknown', 'a Reel still processing');
+  assert.deepEqual(await ask('7003'), { status: 'live', url: 'u7003' });
+});
+
+test('Facebook by text: a text post is not taken for a photo post with the same caption', async () => {
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1\/posts/, () => json({ data: [{ id: 'p1_30', message: 'Hello', created_time: new Date().toISOString() }] }));
+  const photo = { text: 'Hello', media: [{ url: 'https://cdn.example.com/a.jpg', type: 'image' }] };
+  assert.equal((await engine().checkStatus({ channel: fb, since: since(), post: photo })).status, 'unknown');
+  assert.deepEqual(await engine().checkStatus({ channel: fb, since: since(), post: { text: 'Hello' } }), { status: 'live', externalId: 'p1_30' });
+});
+
+test('Bluesky: the write-server check needs a real session', async () => {
+  plc();
+  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.getRecord/, () => json({ error: 'RecordNotFound' }, 400));
+  route(/POST https:\/\/bsky\.social\/xrpc\/com\.atproto\.server\.createSession/, () => json({ error: 'ServiceUnavailable', did: 'did:plc:me', didDoc: didDoc('https://bsky.social') }));
+  assert.equal((await engine().checkStatus({ channel: bsky, externalId: 'at://did:plc:me/app.bsky.feed.post/3kq' })).status, 'unknown');
+  route(/POST https:\/\/bsky\.social\/xrpc\/com\.atproto\.server\.createSession/, () => json({ did: 'did:plc:me' }));
+  assert.equal((await engine().checkStatus({ channel: bsky, externalId: 'at://did:plc:me/app.bsky.feed.post/3kq' })).status, 'unknown', 'no session tokens');
+});
+
+test('a token carrying the engine\'s own app secret is refused, without a per-call app', async () => {
+  route(/POST https:\/\/www\.linkedin\.com\/oauth\/v2\/accessToken/, () => json({ access_token: `t-${env.LINKEDIN_CLIENT_SECRET}`, expires_in: 3600 }));
+  route(/GET https:\/\/api\.linkedin\.com\/v2\/(userinfo|me)/, () => json({ sub: 's', name: 'n', vanityName: 'v' }));
+  await rejects(engine().refreshToken({ channel: { ...li, tokens: { accessToken: 'old', refreshToken: 'rt' } } }), 'platform');
 });

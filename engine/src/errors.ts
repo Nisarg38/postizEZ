@@ -57,10 +57,12 @@ const carries = (v: unknown, secret: string): boolean =>
 
 /** Cuts the secret out of a result's diagnostics (ids, URLs and sealed blobs untouched); refuses tokens that carry it. */
 export function clean<R>(r: R, secret: string): R {
-  if (!secret || !r || typeof r !== 'object') return r;
+  if (!r || typeof r !== 'object') return r;
   const o: any = r;
+  // Tokens are checked against the call's app secret and the engine's own (whether or not the call passed an app).
   const tokens = o.step?.tokens ?? (typeof o.accessToken === 'string' ? o : o.tokens);
-  if (tokens && carries(tokens, secret)) throw new EngineError('platform', 'the platform returned an unexpected token');
+  if (tokens && [secret, ...secrets()].some((s) => !!s && carries(tokens, s))) throw new EngineError('platform', 'the platform returned an unexpected token');
+  if (!secret) return r;
   const out = { ...o };
   for (const k of ['error', 'warning']) if (typeof out[k] === 'string') out[k] = cut(out[k], secret);
   if (out.step && typeof out.step.error === 'string') out.step = { ...out.step, error: cut(out.step.error, secret) };

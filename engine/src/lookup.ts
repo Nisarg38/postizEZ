@@ -331,7 +331,8 @@ async function writeHostIs(ch: ChannelRef, pds: string): Promise<void> {
   });
   if (res.status !== 200 || !JSON_TYPE.test(res.headers.get('content-type') || '')) throw new Unknown(res.status);
   const session: any = await res.json().catch(() => null);
-  if (!isObj(session) || session.did !== accountOf(ch).internalId) throw new Unknown(200);
+  // A real session: no error, its tokens, and this account's DID.
+  if (!isObj(session) || 'error' in session || !isStr(session.accessJwt) || !isStr(session.refreshJwt) || session.did !== accountOf(ch).internalId) throw new Unknown(200);
   const endpoint = session.didDoc !== undefined && isValidDidDoc(session.didDoc) ? getPdsEndpoint(session.didDoc) : undefined;
   let host: string;
   try {
@@ -407,8 +408,13 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
         // (Graph code 100 "does not exist, cannot be loaded due to missing permissions"), so by id
         // they answer live or unknown, never missing.
         case 'facebook': {
-          const r = ok(await get(`${GRAPH}/${encodeURIComponent(id)}?fields=permalink_url,id&access_token=${encodeURIComponent(token)}`));
+          // Live means published: a Page post must say is_published; a video or Reel (a bare id, assigned at
+          // upload) must be published with its publishing phase complete, as the publish flow requires.
+          const video = !id.includes('_');
+          const r = ok(await get(`${GRAPH}/${encodeURIComponent(id)}?fields=${video ? 'permalink_url,id,published,status' : 'permalink_url,id,is_published'}&access_token=${encodeURIComponent(token)}`));
           if (r.id !== id || r.error) throw new Unknown(200);
+          const published = video ? r.published === true && r.status?.publishing_phase?.status === 'complete' : r.is_published === true;
+          if (!published) return { status: 'unknown', error: 'facebook has this post, but it is not published (a draft, or still processing)' };
           return live(r.permalink_url);
         }
         case 'instagram': {
@@ -509,11 +515,14 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
         return decide(items, false);
       }
       case 'facebook': {
-        const r = proof(await get(`${GRAPH}/${encodeURIComponent(a.internalId)}/posts?fields=id,message,created_time,permalink_url&since=${Math.floor(from / 1000)}&limit=50&access_token=${encodeURIComponent(token)}`, {}, false));
+        const r = proof(await get(`${GRAPH}/${encodeURIComponent(a.internalId)}/posts?fields=id,message,created_time,permalink_url,attachments{media_type}&since=${Math.floor(from / 1000)}&limit=50&access_token=${encodeURIComponent(token)}`, {}, false));
         if (!isObj(r) || !paging(r.paging)) throw new Unknown(200);
         const data = list(r.data);
-        if (data.some((p) => !isObj(p) || !isStr(p.id) || !isTime(p.created_time) || field(p.message) === null)) throw new Unknown(200);
-        return byTime(data.map((p) => ({ text: field(p.message)!, at: p.created_time, id: p.id, url: isStr(p.permalink_url) ? p.permalink_url : undefined })), !!r.paging?.next);
+        if (data.some((p) => !isObj(p) || !isStr(p.id) || !isTime(p.created_time) || field(p.message) === null || (p.attachments !== undefined && !(isObj(p.attachments) && Array.isArray(p.attachments.data))))) throw new Unknown(200);
+        // A candidate must look like the post asked about: photos for a photo post, no photos for a text post.
+        const wantsPhotos = Array.isArray(post?.media) && post!.media.length > 0;
+        const photos = (p: any) => (p.attachments?.data || []).some((x: any) => isObj(x) && (x.media_type === 'photo' || x.media_type === 'album'));
+        return byTime(data.map((p) => ({ text: photos(p) === wantsPhotos ? field(p.message)! : '', at: p.created_time, id: p.id, url: isStr(p.permalink_url) ? p.permalink_url : undefined })), !!r.paging?.next);
       }
       case 'instagram': {
         const r = proof(await get(`${GRAPH}/${encodeURIComponent(a.internalId)}/media?fields=id,caption,timestamp,permalink&limit=50&access_token=${encodeURIComponent(token)}`, {}, false));
