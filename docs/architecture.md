@@ -29,6 +29,14 @@ src/
     connect.ts            OAuth connect flow (Postiz's auth code) and one-time links
     delete.ts             deleting live posts (Postiz has no delete)
     meta-extras.ts        Meta features Postiz lacks: tags, Facebook Reels, editing (see below)
+    publish.ts            one publish attempt and one pending check (shared with engine/)
+engine/                   the engine Worker: stateless RPC, no storage (docs/engine.md)
+  wrangler.jsonc          no bindings, no workers.dev, no preview URLs, no routes
+  src/index.ts            the Engine entrypoint; fetch() is a 404
+  src/connect.ts          step-based connect with sealed context
+  src/publish.ts          publish, continuePublish, refreshToken, error mapping
+  src/lookup.ts           checkStatus and fetchMetrics (read-only)
+  src/seal.ts             AES-GCM sealed blobs bound to a purpose and channel
 upstream/                 everything that comes from Postiz
   postiz.lock.json        pinned release (tag + SHA) and provider list
   sync.mjs                copies the pinned files into vendor/, byte for byte
@@ -79,9 +87,11 @@ Edits (`update_post`, `cancel_post`, `retry_post`) take the same conditional-wri
   | `@temporalio/activity` | A plain `Error` subclass |
   | `sharp` | Pass-through: X images are uploaded as originals |
   | `undici` and the SSRF dispatcher | Workers `fetch` |
+  | `AuthService` (engine only) | Identity: the caller keeps Bluesky/Mastodon details encrypted on its side |
+  | `yup`, `image-to-pdf` (engine only) | Unused import; LinkedIn PDF carousels fail with a clear error |
 
 - The `upstream` GitHub Action checks daily for a new Postiz release. When one appears, it re-vendors, typechecks and builds, then opens a PR titled `postiz → vX.Y.Z (sha)`.
-- Only `src/platforms/index.ts` imports Postiz. Everything else uses its `SocialProvider` interface, so most releases need no code change.
+- Only `src/platforms/index.ts` (and, for Bluesky, Mastodon and LinkedIn, `engine/src/platforms.ts`) imports Postiz providers. Everything else uses its `SocialProvider` interface, so most releases need no code change.
 
 ## Beyond Postiz: `meta-extras.ts`
 

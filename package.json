@@ -31,6 +31,8 @@
     "dev": "wrangler dev --test-scheduled",
     "deploy": "wrangler deploy",
     "build": "wrangler deploy --dry-run --outdir dist",
+    "build:engine": "wrangler deploy --dry-run -c engine/wrangler.jsonc --outdir dist",
+    "deploy:engine": "wrangler deploy -c engine/wrangler.jsonc",
     "typecheck": "node upstream/typecheck.mjs",
     "sync": "node upstream/sync.mjs",
     "postizez": "node cli/postizez.mjs",
