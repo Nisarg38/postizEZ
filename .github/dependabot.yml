@@ -5,6 +5,9 @@ updates:
   - package-ecosystem: npm
     directory: /
     schedule: { interval: monthly }
+    # Runtime dependencies are the libraries Postiz's provider code imports.
+    # Change them deliberately, alongside a Postiz bump, so only dev tools here.
+    allow: [{ dependency-type: development }]
     groups:
       npm: { patterns: ['*'] }
   - package-ecosystem: github-actions
