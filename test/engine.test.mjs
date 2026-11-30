@@ -1567,3 +1567,44 @@ test('a returned URL carrying a credential in any percent-encoding is left out; 
   route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.getRecord/, () => json({ uri: 'at://did:plc:me/app.bsky.feed.post/3kn', value: { $type: 'app.bsky.feed.post', text: 'x', createdAt: new Date().toISOString(), error: 'RecordNotFound' } }));
   assert.equal((await engine().checkStatus({ channel: bsky, externalId: 'at://did:plc:me/app.bsky.feed.post/3kn' })).status, 'unknown');
 });
+
+// Any encoding: every byte percent-encoded, upper or lower case, so no canonical encoder produces it.
+const pctAll = (s, lower = false) => [...s].map((c) => '%' + c.charCodeAt(0).toString(16).padStart(2, '0')[lower ? 'toLowerCase' : 'toUpperCase']()).join('');
+const readable = (text, secret) => {
+  let cur = String(text);
+  for (let i = 0; i < 3; i++) cur = cur.replace(/%([0-9a-f]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16)));
+  return cur.includes(secret);
+};
+
+test('credentials in any percent-encoding never reach diagnostics, URLs or connect fields', async () => {
+  // A Bluesky publish error quoting the fresh session token fully percent-encoded.
+  const JWT = 'fresh-session-jwt-0123456789abcdef';
+  route(/POST https:\/\/bsky\.social\/xrpc\/com\.atproto\.server\.createSession/, () => json({ accessJwt: JWT, refreshJwt: 'refresh-jwt-0123456789abcdef', handle: 'me.bsky.social', did: 'did:plc:me', active: true }));
+  route(/POST https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.createRecord/, () => json({ error: 'InvalidRequest', message: `see https://pds.example/x?s=${pctAll(JWT, true)}` }, 400));
+  const r = await engine().publish({ channel: bsky, post: { text: 'Hello sky' } });
+  assert.ok(!readable(JSON.stringify(r), JWT), JSON.stringify(r));
+
+  // A permalink with the token encoded in one parameter and a stray % in another.
+  const tok = 'masto_access_token_0123';
+  const ch = { ...masto, tokens: { ...masto.tokens, accessToken: tok } };
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/850/, () => json({ id: '850', url: `https://social.example.org/@t/850?a=100%&k=${pctAll(tok)}`, content: 'x', created_at: '2026-11-30T10:00:00Z', account: { id: '1099' } }));
+  assert.deepEqual(await engine().checkStatus({ channel: ch, externalId: '850' }), { status: 'live' });
+
+  // Facebook: the final Page picture echoing the sealed user token in a non-canonical encoding.
+  const USER = 'long-user-token-0123456789';
+  const e = engine();
+  const st = await e.connectStart({ platform: 'facebook', redirectUri: redirect('facebook') });
+  const q = query(st.step.url);
+  metaLogin(q.scope);
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/oauth\/access_token\?grant_type=fb_exchange_token/, () => json({ access_token: USER }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/me\/accounts/, () => json({ data: [{ id: 'p1', name: 'Page One', access_token: 'page-token-abcdefghijkl' }] }));
+  const choose = await e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: st.context, answer: { code: 'c', state: q.state } });
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/me\/accounts/, () => json({ data: [{ id: 'p1', name: 'Page One', access_token: 'page-token-abcdefghijkl', picture: { data: { url: `https://fb.example.com/p.jpg?u=${pctAll(USER)}` } } }] }));
+  const done = await e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: choose.context, answer: { choice: 'p1' } });
+  assert.deepEqual(done.step.account, { externalId: 'p1', name: 'Page One' });
+});
+
+test('X missing: a not-found entry with anything beyond the documented fields is not proof', async () => {
+  route(/GET https:\/\/api\.x\.com\/2\/tweets\/111/, () => json({ errors: [{ type: 'https://api.twitter.com/2/problems/resource-not-found', resource_type: 'tweet', resource_id: '111', parameter: 'id', value: '111', title: 'Not Found Error', errors: [{ message: 'not authorized' }] }] }));
+  assert.equal((await engine().checkStatus({ channel: xch, externalId: '111' })).status, 'unknown');
+});

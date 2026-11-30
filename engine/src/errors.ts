@@ -5,19 +5,27 @@ import type { EngineErrorCode } from './types';
 
 /** The current call's channel credentials (tokens, app password), cut out of every message the call builds. */
 const quiet = new AsyncLocalStorage<string[]>();
-const keepable = (values: unknown[]) => values.filter((v): v is string => typeof v === 'string' && v.length >= 12);
+const keepable = (values: unknown[]) => values.filter((v): v is string => typeof v === 'string' && v.length >= 12 && v.length <= 8192);
+/** At most this many credentials per call (a call meets a handful); duplicates are kept once. */
+const MAX_QUIET = 64;
+const add = (store: string[], values: unknown[]) => {
+  for (const v of keepable(values)) if (store.length < MAX_QUIET && !store.includes(v)) store.push(v);
+};
 /** One list per call: a nested scope adds to it, so values learned anywhere in the call are cut everywhere in it. */
 export const withQuiet = <T>(values: unknown[], fn: () => Promise<T>): Promise<T> => {
   const store = quiet.getStore();
   if (store) {
-    store.push(...keepable(values));
+    add(store, values);
     return fn();
   }
-  return quiet.run(keepable(values), fn);
+  const fresh: string[] = [];
+  add(fresh, values);
+  return quiet.run(fresh, fn);
 };
 /** Credentials issued during the call (a fresh session or access token): cut out of everything the call returns. */
 export const remember = (values: unknown[]) => {
-  quiet.getStore()?.push(...keepable(values));
+  const store = quiet.getStore();
+  if (store) add(store, values);
 };
 const quieted = () => quiet.getStore() || [];
 
@@ -57,8 +65,35 @@ function formsOf(secret: string): string[] {
 }
 
 /**
+ * The ways a value can appear in text: as written, with each %XX decoded on its own (a stray % elsewhere
+ * cannot stop it; up to three rounds, for double encoding), '+' as a space, and \uXXXX or \/ escapes undone.
+ */
+function readings(v: string): string[] {
+  const out = new Set([v]);
+  let cur = v;
+  for (let i = 0; i < 3; i++) {
+    const next = cur.replace(/%([0-9a-f]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16)));
+    if (next === cur) break;
+    out.add(next);
+    cur = next;
+  }
+  for (const x of [...out]) out.add(x.replace(/\+/g, ' '));
+  for (const x of [...out]) out.add(x.replace(/\\u([0-9a-f]{4})/gi, (_, h) => String.fromCharCode(parseInt(h, 16))).replace(/\\\//g, '/'));
+  return [...out];
+}
+
+/** Does this text hold the credential, in any of those readings? */
+export function contains(text: string, secret: string): boolean {
+  return !!secret && readings(String(text)).some((x) => x.includes(secret));
+}
+
+/** What a diagnostic becomes when a credential in it cannot be cut out exactly. */
+const WITHHELD = 'details withheld (they held a credential)';
+
+/**
  * Cuts a secret out of text, as written and URL- or form-encoded, and the
- * start of one left at the end of text that was cut short elsewhere.
+ * start of one left at the end of text that was cut short elsewhere. If the
+ * secret can still be read in it some other way, the whole text is withheld.
  */
 export function cut(text: string, secret: unknown): string {
   if (typeof secret !== 'string' || !secret) return text;
@@ -72,12 +107,12 @@ export function cut(text: string, secret: unknown): string {
       }
     }
   }
-  return out;
+  return contains(out, secret) ? WITHHELD : out;
 }
 
 /** Does any string in this value (tokens, at any depth) contain the secret, as written or encoded? */
 const carries = (v: unknown, secret: string): boolean =>
-  typeof v === 'string' ? formsOf(secret).some((f) => v.includes(f)) : !!v && typeof v === 'object' && Object.values(v).some((x) => carries(x, secret));
+  typeof v === 'string' ? formsOf(secret).some((f) => v.includes(f)) || contains(v, secret) : !!v && typeof v === 'object' && Object.values(v).some((x) => carries(x, secret));
 
 /** Cuts the secret out of a result's diagnostics (ids, URLs and sealed blobs untouched); refuses tokens that carry it. */
 export function clean<R>(r: R, secret: string, also: unknown[] = []): R {
@@ -94,19 +129,8 @@ export function clean<R>(r: R, secret: string, also: unknown[] = []): R {
   // left out; a required one (a login address, a name or id) makes the call fail.
   // The tokens this result hands over count too: they belong in `tokens`, nowhere else.
   const handed = tokens ? [tokens.accessToken, tokens.refreshToken, tokens.extra?.appPassword].filter((t): t is string => typeof t === 'string').flatMap((t) => [t, ...t.split(/:|___/)]).filter((t) => t.length >= 12) : [];
-  // Checked as sent and percent-decoded (a credential can be encoded any way in a URL).
-  const decoded = (v: string) => {
-    const out = [v];
-    for (const x of [v, v.replace(/\+/g, ' ')]) {
-      try {
-        out.push(decodeURIComponent(x));
-      } catch {
-        // not valid percent-encoding: as sent only
-      }
-    }
-    return out;
-  };
-  const has = (v: unknown) => typeof v === 'string' && decoded(v).some((x) => [...all, ...handed].some((c) => carries(x, c)));
+  // Checked in every reading (a credential can be encoded any way in a URL).
+  const has = (v: unknown) => typeof v === 'string' && [...all, ...handed].some((c) => carries(v, c));
   // A published post whose id carries a credential: it may be live, but its id cannot be returned.
   if (out.status === 'published' && has(out.externalId)) return { status: 'unclear', error: 'the platform answered with an unexpected post id; check the post by hand' } as any;
   const refuse = () => new EngineError('platform', 'the platform returned an unexpected value');

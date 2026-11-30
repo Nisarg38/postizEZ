@@ -239,8 +239,30 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
  * Bluesky on every post): they are remembered so that no message or field the call returns carries them.
  */
 async function rememberIssued(u: URL, res: Response) {
-  if (!/token|session|oauth/i.test(u.pathname) || !/json/i.test(res.headers.get('content-type') || '')) return;
-  const body: any = await res.clone().json().catch(() => null);
+  if (!/token|session|oauth/i.test(u.pathname) || !/json/i.test(res.headers.get('content-type') || '') || !res.body) return;
+  // Read at most 64 KB of a copy (token answers are small); the provider still gets the whole body.
+  const reader = res.clone().body!.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > 65_536) return;
+      chunks.push(value);
+    }
+  } catch {
+    return;
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+  let body: any;
+  try {
+    body = JSON.parse(new TextDecoder().decode(Buffer.concat(chunks)));
+  } catch {
+    return;
+  }
   if (body && typeof body === 'object') remember([body.access_token, body.refresh_token, body.id_token, body.accessJwt, body.refreshJwt]);
 }
 

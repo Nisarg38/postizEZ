@@ -4,7 +4,7 @@
 // sealed into `context` instead of being stored.
 import { errText } from '../../src/platforms/publish';
 import { appOf, appScope, withEnv } from './appkeys';
-import { EngineError, clean as cleanResult, cut, withQuiet } from './errors';
+import { EngineError, clean as cleanResult, contains, cut, withQuiet } from './errors';
 import { blueskyService, platformOf, providerFor, publicHost } from './platforms';
 import { expiry } from './publish';
 import { seal, unseal } from './seal';
@@ -70,7 +70,7 @@ const str = (v: unknown, max = 1000) => (typeof v === 'string' && v && v.length 
 /** The credentials known at a step, and their parts (Instagram's "<page>___<user>"), to keep out of public fields. */
 const credentials = (...values: unknown[]) =>
   values.filter((v): v is string => typeof v === 'string').flatMap((v) => [v, ...v.split('___')]).filter((v) => v.length >= 8);
-const bears = (v: string | undefined, known: string[]) => !!v && known.some((k) => v.includes(k) || v.includes(encodeURIComponent(k)));
+const bears = (v: string | undefined, known: string[]) => !!v && known.some((k) => contains(v, k));
 /**
  * The account to return: string fields only; a picture or username carrying a known credential is
  * left out, and a name or id carrying one fails the connect (fixed text).
@@ -179,7 +179,7 @@ async function stepWith(env: Env, platform: Platform, redirectUri: string, base:
         return { client, auth: await (p as any).generateAuthUrl(undefined, client) };
       }).catch(() => null);
       // A login address carrying the newly registered secret is never handed to the browser.
-      const leaks = !!started && started.client.client_secret.length >= 8 && [started.client.client_secret, encodeURIComponent(started.client.client_secret)].some((f) => String(started.auth?.url).includes(f));
+      const leaks = !!started && started.client.client_secret.length >= 8 && contains(String(started.auth?.url), started.client.client_secret);
       if (!started || leaks) return next(env, platform, redirectUri, instanceForm(`Could not register with ${host}. Check the address.`), ctx);
       return next(env, platform, redirectUri, { kind: 'redirect', url: started.auth.url }, { phase: 'oauth', state: started.auth.state, codeVerifier: started.auth.codeVerifier, client: started.client });
     }

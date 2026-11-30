@@ -204,7 +204,7 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string)
           // Other errors (not authorized, suspended) do not prove the post is gone.
           if (r.status !== 200 || !r.json || r.hops !== 0 || !isObj(r.body)) throw new Unknown(r.status);
           const errs = list(r.body.errors);
-          const gone = errs.length === 1 && isObj(errs[0]) && ['https://api.twitter.com/2/problems/resource-not-found', 'https://api.x.com/2/problems/resource-not-found'].includes(errs[0].type) && errs[0].resource_type === 'tweet' && errs[0].resource_id === id && errs[0].parameter === 'id' && errs[0].value === id && !('status' in errs[0]);
+          const gone = errs.length === 1 && isObj(errs[0]) && ['https://api.twitter.com/2/problems/resource-not-found', 'https://api.x.com/2/problems/resource-not-found'].includes(errs[0].type) && errs[0].resource_type === 'tweet' && errs[0].resource_id === id && errs[0].parameter === 'id' && errs[0].value === id && Object.keys(errs[0]).every((k) => ['type', 'title', 'detail', 'value', 'parameter', 'resource_type', 'resource_id'].includes(k));
           // Nothing else in the answer: no data, no top-level error, title or detail that could contradict it.
           if (gone && Object.keys(r.body).length === 1) return { status: 'missing' };
           throw new Unknown(200);
