@@ -7,6 +7,7 @@ import { LinkedinProvider } from '@gitroom/nestjs-libraries/integrations/social/
 import { configured, provider, registerAppKeys, registerProviders, type SocialProvider } from '../../src/platforms';
 import type { PublishAccount } from '../../src/platforms/publish';
 import { EngineError, remember, taint } from './errors';
+import type { Signal } from './reasons';
 import type { ChannelRef, Platform } from './types';
 
 registerProviders({
@@ -106,7 +107,8 @@ export function blueskyService(value?: string): string | null {
 
 /** `limited`: publishing writes refused for rate limiting (seen here even when a client library wraps the error). */
 /** `refusedWrites`: publishing writes the platform answered with another 4xx. */
-export type Sent = { requests: number; publishWrites: number; okPublishWrites: number; doubtfulWrites: number; refusedWrites: number; limited: number; retryAfterMs?: number };
+/** `signal`: the last refusal the call saw (HTTP status, and the provider's structured error code), for reason codes. */
+export type Sent = { requests: number; publishWrites: number; okPublishWrites: number; doubtfulWrites: number; refusedWrites: number; limited: number; retryAfterMs?: number; signal?: Signal };
 const sent = new AsyncLocalStorage<Sent>();
 
 export const newSent = (): Sent => ({ requests: 0, publishWrites: 0, okPublishWrites: 0, doubtfulWrites: 0, refusedWrites: 0, limited: 0 });
@@ -118,7 +120,11 @@ export const diffSent = (now: Sent, before: Sent): Sent => ({
   refusedWrites: now.refusedWrites - before.refusedWrites,
   limited: now.limited - before.limited,
   retryAfterMs: now.retryAfterMs,
+  signal: now.signal,
 });
+
+/** The current call's last refusal, if it saw one. */
+export const lastSignal = (): Signal | undefined => sent.getStore()?.signal;
 
 export const tracked = <T>(fn: (s: Sent) => Promise<T>) => {
   const s = newSent();
@@ -218,6 +224,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     throw err;
   }
   await rememberIssued(u, res);
+  if (s && !res.ok) s.signal = { status: res.status, ...(await providerCode(res)) };
   if (s && publishing) {
     if (res.status >= 500 || res.status === 408 || (res.status >= 300 && res.status < 400)) {
       s.doubtfulWrites++;
@@ -238,9 +245,9 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
  * Logins, session refreshes and token exchanges hand out new credentials mid-call (Postiz signs in to
  * Bluesky on every post): they are remembered so that no message or field the call returns carries them.
  */
-async function rememberIssued(u: URL, res: Response) {
-  if (!/token|session|oauth/i.test(u.pathname) || !/json/i.test(res.headers.get('content-type') || '') || !res.body) return;
-  // Read at most 64 KB of a copy (token answers are small); the provider still gets the whole body.
+/** At most 64 KB of a copy of a JSON answer, parsed; null if it is larger, unreadable or not JSON. The provider still gets the whole body. */
+async function readJson(res: Response): Promise<{ ok: boolean; body?: any }> {
+  if (!/json/i.test(res.headers.get('content-type') || '') || !res.body) return { ok: true };
   const reader = res.clone().body!.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
@@ -249,27 +256,42 @@ async function rememberIssued(u: URL, res: Response) {
       const { done, value } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > 65_536) {
-        // Too large to read: a credential it may hold cannot be cut out, so the call's diagnostics are withheld.
-        if (res.ok) taint();
-        return;
-      }
+      if (size > 65_536) return { ok: false };
       chunks.push(value);
     }
   } catch {
-    if (res.ok) taint(); // unreadable: as above
-    return;
+    return { ok: false };
   } finally {
     reader.cancel().catch(() => {});
   }
-  let body: any;
   try {
-    body = JSON.parse(new TextDecoder().decode(Buffer.concat(chunks)));
+    return { ok: true, body: JSON.parse(new TextDecoder().decode(Buffer.concat(chunks))) };
   } catch {
-    if (res.ok) taint(); // declared JSON, yet unreadable: as above
+    return { ok: false };
+  }
+}
+
+async function rememberIssued(u: URL, res: Response) {
+  if (!/token|session|oauth|getServiceAuth/i.test(u.pathname)) return;
+  const { ok, body } = await readJson(res);
+  // A credential answer too large or malformed to read: what it hands out cannot be checked, so the call
+  // cannot return platform ids or URLs (see clean).
+  if (!ok) {
+    if (res.ok) taint();
     return;
   }
-  if (body && typeof body === 'object') remember([body.access_token, body.refresh_token, body.id_token, body.accessJwt, body.refreshJwt]);
+  if (body && typeof body === 'object') remember([body.access_token, body.refresh_token, body.id_token, body.accessJwt, body.refreshJwt, body.token]);
+}
+
+/** A provider's structured error code: Graph's numeric `error.code` and `error_subcode`, or an AT Protocol error name. Never its text. */
+async function providerCode(res: Response): Promise<{ code?: string | number; subcode?: number }> {
+  const { body } = await readJson(res);
+  if (!body || typeof body !== 'object') return {};
+  if (body.error && typeof body.error === 'object' && Number.isInteger(body.error.code)) {
+    return { code: body.error.code, ...(Number.isInteger(body.error.error_subcode) ? { subcode: body.error.error_subcode } : {}) };
+  }
+  if (typeof body.error === 'string' && /^[A-Za-z]{1,64}$/.test(body.error)) return { code: body.error };
+  return {};
 }
 
 /**

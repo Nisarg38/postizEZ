@@ -2,12 +2,13 @@
 // storage. Postiz's error classes decide what the caller may do next.
 import { BadBody, Disconnect, PublishedWithError, RefreshToken, type PendingCheckResponse, type PostResponse } from '../../src/platforms';
 import { checkPendingOnce, errText, rateLimited, startPublish, transient, type PublishAccount, type PublishPost } from '../../src/platforms/publish';
+import { reasonOf, say, type Signal } from './reasons';
 import { withDefaults } from '../../src/platforms';
 import { appOf, withEnv } from './appkeys';
-import { EngineError, redact } from './errors';
-import { Ambiguous, HeldBack, RateLimited, accountOf, diffSent, providerFor, tracked, type Sent } from './platforms';
+import { EngineError } from './errors';
+import { Ambiguous, HeldBack, RateLimited, accountOf, diffSent, lastSignal, providerFor, tracked, type Sent } from './platforms';
 import { seal, unseal } from './seal';
-import type { ChannelRef, ChannelTokens, EnginePost, Platform, PublishResult } from './types';
+import type { ChannelRef, ChannelTokens, EnginePost, Platform, PublishResult, Reason } from './types';
 
 
 /** A pending publish can be continued for this long. */
@@ -92,13 +93,13 @@ async function settle(
   env: Env, channel: ChannelRef, a: PublishAccount, res: PostResponse, sent: Sent,
   o: { note?: string; continuing?: boolean; wrote?: boolean; keys?: Keys }
 ): Promise<PublishResult> {
-  if (res.status !== 'pending') return published(res.postId, res.releaseURL, o.note);
+  if (res.status !== 'pending') return published(a.platform, res.postId, res.releaseURL, o.note);
   let data = res.pendingData;
   // A publishing write in the first step already went through (e.g. a Facebook Reel's finish): part is live.
   let wrote = !!o.wrote || sent.okPublishWrites > 0;
   const later = async (retryAfterMs = CHECK_AFTER_MS): Promise<PublishResult> => ({
     status: 'pending',
-    pending: await seal(env.ENGINE_SECRET, 'pending', binding(channel, o.keys), { pendingData: data, ...(wrote ? { wrote } : {}), ...(o.note ? { warning: redact(o.note).slice(0, 500) } : {}) /* redacted now, in this call's scope: a later call may use a rotated secret */ } satisfies Pending, PENDING_TTL_MS),
+    pending: await seal(env.ENGINE_SECRET, 'pending', binding(channel, o.keys), { pendingData: data, ...(wrote ? { wrote } : {}), ...(o.note ? { warning: noteOf(a.platform, o.note) } : {}) /* sealed as fixed text: no platform words are kept */ } satisfies Pending, PENDING_TTL_MS),
     retryAfterMs,
   });
   for (let i = 0; i < INLINE_STEPS; i++) {
@@ -110,10 +111,10 @@ async function settle(
       const c = classify(a.platform, err, diffSent(sent, before));
       // Nothing of this post is live yet on a fresh publish: the caller may publish again. Otherwise carry on later.
       if (c.status === 'retry') return wrote || o.continuing ? later(c.retryAfterMs) : c;
-      if (wrote && c.status === 'failed') return { status: 'unclear', error: `part of this post is already live: ${c.error}` };
+      if (wrote && c.status === 'failed') return { status: 'unclear', error: say.partlyLive(a.platform, diffSent(sent, before).signal), reason: c.reason };
       return c;
     }
-    if (r.status === 'completed') return published(r.postId, r.releaseURL, o.note);
+    if (r.status === 'completed') return published(a.platform, r.postId, r.releaseURL, o.note);
     if (sent.okPublishWrites > before.okPublishWrites) wrote = true;
     const progressed = JSON.stringify(r.pendingData) !== JSON.stringify(data);
     data = r.pendingData;
@@ -122,11 +123,30 @@ async function settle(
   return later();
 }
 
-const published = (postId: string, url: string | undefined, warning?: string): PublishResult => ({
+/**
+ * A follow-up step's note as fixed text. The engine's own notes (from src/platforms) start with a fixed
+ * marker it wrote itself; whatever follows the marker may be the platform's words and is never returned.
+ * A note already turned into fixed text (sealed in a pending blob) is kept as it is.
+ */
+const NOTES: [marker: string, text: (p: string) => string][] = [
+  ['cover not set', (p) => `the post is live on ${p}, but its cover image was not set`],
+  ['posted as a Page video', (p) => `the post is live on ${p} as a Page video: the Reels API refused it`],
+];
+const FIXED_NOTES = new Set<string>();
+function noteOf(platform: string, note: string): string {
+  if (FIXED_NOTES.has(note)) return note;
+  const known = NOTES.find(([marker]) => note.startsWith(marker));
+  const text = known ? known[1](platform) : `the post is live on ${platform}, but a follow-up step failed`;
+  FIXED_NOTES.add(text);
+  return text;
+}
+const isFixedNote = (platform: string, note: string) => NOTES.some(([, t]) => t(platform) === note) || note === `the post is live on ${platform}, but a follow-up step failed`;
+
+const published = (platform: string, postId: string, url: string | undefined, warning?: string, reason: Reason = 'unknown'): PublishResult => ({
   status: 'published',
   externalId: String(postId),
   ...(url ? { url } : {}),
-  ...(warning ? { warning: redact(warning) } : {}),
+  ...(warning ? { warning: isFixedNote(platform, warning) ? warning : noteOf(platform, warning), reason } : {}),
 });
 
 /**
@@ -142,28 +162,30 @@ const published = (postId: string, url: string | undefined, warning?: string): P
  *   anything else: failed if nothing publishing was sent, else unclear
  */
 export function classify(platform: string, err: any, sent: Sent): PublishResult {
-  // Judged on the platform's own words; only the redacted text is returned.
+  // The outcome is judged as before (Postiz's error classes, and its own messages for "may already be
+  // live"); what is returned is fixed text and a reason from structured signals only.
   const raw = errText(err);
-  const text = redact(raw);
+  const signal: Signal | undefined = sent.signal;
+  const reason = reasonOf(signal, err);
   if (err instanceof EngineError) return { status: 'failed', error: err.message, code: 'invalid' };
-  if (err instanceof PublishedWithError) return published(err.releaseId, err.releaseURL, text);
-  if (/may (have )?already (been )?publish|may already be live|check your (account|page) before posting again/i.test(raw)) return { status: 'unclear', error: text };
-  // Postiz: Instagram sometimes answers media_publish with 2207051 and publishes anyway.
-  if (platform === 'instagram' && /2207051|Instagram blocked your request/.test(raw)) return { status: 'unclear', error: text };
+  if (err instanceof PublishedWithError) return published(platform, err.releaseId, err.releaseURL, `${platform} follow-up`, reason);
+  if (/may (have )?already (been )?publish|may already be live|check your (account|page) before posting again/i.test(raw)) return { status: 'unclear', error: say.unclear(platform, signal), reason };
+  // Postiz: Instagram sometimes answers media_publish with 2207051 and publishes anyway (its error subcode).
+  if (platform === 'instagram' && (signal?.subcode === 2207051 || /Instagram blocked your request/.test(raw))) return { status: 'unclear', error: say.unclear(platform, signal), reason };
   if (err instanceof HeldBack) {
     // A write was refused and the provider wanted to send another (a retry or a fallback). Being refused, the
     // first did not post, but Postiz retries only answers it is unsure of: the post may be live.
-    return { status: 'unclear', error: `${text}; check before posting again` };
+    return { status: 'unclear', error: say.heldBack(platform, signal), reason };
   }
-  if (err instanceof Ambiguous || sent.doubtfulWrites > 0 || sent.okPublishWrites > 0) return { status: 'unclear', error: text };
+  if (err instanceof Ambiguous || sent.doubtfulWrites > 0 || sent.okPublishWrites > 0) return { status: 'unclear', error: say.unclear(platform, signal), reason };
   if (err instanceof RateLimited || sent.limited > 0) return { status: 'retry', reason: 'rate_limit', retryAfterMs: sent.retryAfterMs ?? RATE_LIMIT_AFTER_MS };
-  if (err instanceof RefreshToken) return { status: 'failed', error: text || `${platform} rejected the token`, code: 'refresh_token' };
-  if (err instanceof Disconnect) return { status: 'failed', error: text || `${platform} disconnected this channel`, code: 'disconnected' };
+  if (err instanceof RefreshToken) return { status: 'failed', error: say.token(platform, signal), code: 'refresh_token', reason: 'auth' };
+  if (err instanceof Disconnect) return { status: 'failed', error: say.disconnected(platform, signal), code: 'disconnected', reason: 'auth' };
   if (rateLimited(err, raw)) return { status: 'retry', reason: 'rate_limit', retryAfterMs: RATE_LIMIT_AFTER_MS };
-  if (transient(err)) return sent.publishWrites === 0 ? { status: 'retry', reason: 'network' } : { status: 'unclear', error: text };
-  if (err instanceof BadBody) return { status: 'failed', error: text, code: 'bad_body' };
-  if (sent.publishWrites === 0) return { status: 'failed', error: text };
-  return { status: 'unclear', error: text };
+  if (transient(err)) return sent.publishWrites === 0 ? { status: 'retry', reason: 'network' } : { status: 'unclear', error: say.unclear(platform, signal), reason: 'network' };
+  if (err instanceof BadBody) return { status: 'failed', error: say.refused(platform, signal), code: 'bad_body', reason };
+  if (sent.publishWrites === 0) return { status: 'failed', error: say.refused(platform, signal), reason };
+  return { status: 'unclear', error: say.unclear(platform, signal), reason };
 }
 
 /** The provider's own refresh. Providers without one (X, Mastodon, Bluesky, Facebook pages) need a reconnect instead. */
@@ -176,9 +198,9 @@ export async function refreshToken(env: Env, channel: ChannelRef, keys?: Keys): 
     try {
       return await p.refreshToken(channel.tokens.refreshToken!);
     } catch (err) {
-      if (err instanceof RefreshToken || err instanceof Disconnect) throw new EngineError('reconnect', `${a.platform} refused the refresh; reconnect the channel`);
+      if (err instanceof RefreshToken || err instanceof Disconnect) throw new EngineError('reconnect', `${a.platform} refused the refresh; reconnect the channel`, 'auth');
       // Fixed text: the failure may come after the new token was issued, and the error could quote it.
-      throw new EngineError('platform', `${a.platform} refresh failed; try again later or reconnect the channel`);
+      throw new EngineError('platform', `${say.failed(a.platform, 'token refresh', lastSignal())}; try again later or reconnect the channel`, reasonOf(lastSignal(), err));
     }
   });
   if (!fresh?.accessToken) throw new EngineError('reconnect', `${a.platform} tokens cannot be refreshed; reconnect the channel`);

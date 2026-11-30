@@ -18,6 +18,7 @@ It is not the self-host edition. It has no queue, cron, dashboard, MCP server or
 - **Not public.** `workers_dev: false`, `preview_urls: false`, no routes, and `fetch()` answers 404 to everything. Only a Worker with a service binding to the `Engine` entrypoint can call it.
 - **No retries, no re-posts.** Each call makes one attempt. The result says what is safe to do next (see [Publish results](#publish-results)). Postiz's request helper retries a request when the platform answers 429 or 500. In the engine, a publishing request that gets a 5xx, a 408, a redirect or no answer is stopped right there: the call ends `unclear`, and no further publishing request goes out. A 429, or a 4xx that says it is a rate limit, is stopped the same way, and the call ends `retry` (or `pending` if part of the post is already live). After any publishing write that did not go through cleanly, no further publishing write is sent in that call. Postiz also retries some 4xx answers, and some providers try a fallback create; when either is held back, the result is `unclear`. Postiz's retry loop therefore never resends a create. Logins, token exchanges and media uploads keep Postiz's own retries.
 - **Quiet logs.** One line per call: `engine <method> <platform> <outcome>`. No tokens, post text or account ids. Vendored code's own `console` output is silenced in the engine.
+- **No platform text.** Every `error` and `warning` the engine returns, and every `EngineError` message, is fixed text built from the platform name, the outcome and the HTTP status, never the platform's own words. A `reason` code says why (see [Reasons](#reasons)).
 
 ### Sealed state
 
@@ -73,6 +74,8 @@ The Bluesky app password is a credential: store it encrypted, like the tokens.
 | `retry` | `rate_limit`, or `network` before anything publishing was sent; nothing is live | `publish` again later |
 | `failed` | Not published. `code`: `refresh_token` (refresh, then publish again), `disconnected` (reconnect), `bad_body` (the platform refused the post), `invalid` (bad request or engine config; nothing sent) | Fix, refresh or reconnect |
 | `unclear` | May be live: a write got a 5xx or no answer, or the provider said it may already have published | Never re-post blindly; `checkStatus` |
+
+`error` and `warning` are fixed text, for example `"mastodon refused the post (HTTP 422)"` or `"the post is live on facebook, but its cover image was not set"`; `reason` says why (see [Reasons](#reasons)). To show a person why a post failed, map `reason` to your own message.
 
 How Postiz's errors map, in this order:
 
@@ -164,8 +167,29 @@ The keys must have the platform's shape, because Postiz puts some of them into U
 - **A pending publish keeps its app.** A `pending` blob is bound to the `clientId` it was published with; `continuePublish` must pass an `app` with that `clientId` (or none, if the publish had none), else `expired`. The secret may differ, so a rotated secret can continue it.
 - **Use a channel with the app it was connected with.** Tokens belong to the app that issued them.
 - **Isolated per call.** Postiz's providers read app keys from `process.env`, which a Worker isolate shares between the calls it runs at once. The engine never writes a per-call credential there. At load it replaces `process.env` with a read-through view: a key in the current call's `AsyncLocalStorage` scope wins, everything else comes from the real environment. Another in-flight call sees only its own scope, or the engine's secrets. The providers read keys inside the call (each method builds its own client), and `AsyncLocalStorage` follows the call through awaits, timers and `fetch`. Tests interleave calls with different apps. If a runtime does not allow the view, a call with `app` fails with `not_configured` instead of falling back.
-- **Never logged or returned.** The log line is unchanged (method, platform, outcome). Credentials issued during the call (a new session, as Postiz signs in to Bluesky on every post, or a token exchange) are remembered for the call (read from at most 64 KB of the answer, at most 64 per call) and treated like the others; if such an answer cannot be read, every diagnostic of that call is withheld. A credential is recognised through any mix of percent-encoding (as UTF-8), double encoding, `+` for space, `\u`/`\x` escapes, escaped backslashes, HTML character references and Unicode compatibility forms; a diagnostic in which one is still readable after cutting is withheld whole. Errors are classified on the platform's own words, before any of this. Every message the engine builds during the call has the call's secret (and the engine's own configured secrets, and the channel's tokens and app password, and a Mastodon app's client secret during a connect, when 12 characters or longer) cut out (as written, URL- and form-encoded) before it is shortened. That covers `error`, `warning`, a step's `error` and thrown messages, including when a connect step's app came from the sealed context. The start of a secret left at the end of a message that was cut short elsewhere is removed too. A warning carried in a `pending` blob is redacted before it is sealed. Ids, URLs, statuses and sealed blobs are never rewritten (they are the platform's identifiers, and changing them would break the result). Public profile fields must be strings. A returned address or profile field carrying any of these, or a token the call obtained (a connect's new access token, Meta's user token, or a Page token from the same listing), is left out (a page label carrying one shows the page id instead); a published post whose id carries one is reported `unclear` (a login address, name or id carrying one makes the call fail). A token that contains the secret, one of the engine's own configured secrets, or (in a Mastodon connect) the app's client secret, is refused (`platform`) rather than returned, and a malformed `app` is refused without repeating it.
+- **Never logged or returned.** The log line is unchanged (method, platform, outcome), and no message carries platform text, so none can carry a credential. What a call hands back from the platform (a post's id and URL, account names and pictures at connect, tokens) is checked against every credential the call knows: the call's app secret, the engine's own secrets, the channel's tokens and app password, a Mastodon app's client secret during a connect, and credentials issued during the call (a new session, as Postiz signs in to Bluesky on every post, or a token exchange; read from at most 64 KB of the answer, at most 64 per call). A credential is recognised through any mix of percent-encoding (as UTF-8), double encoding, `+` for space, `\u`/`\x` escapes, escaped backslashes, HTML character references and Unicode compatibility forms. An optional field carrying one is left out; a login address, name or id carrying one fails the call; a published post whose id carries one is reported `unclear`. A token that contains the call's secret, one of the engine's own secrets or (in a Mastodon connect) the app's client secret is refused. If a credential answer cannot be read (too large, malformed), the call returns no platform ids or URLs: a publish answers `unclear`, a connect fails.
 
+
+### Reasons
+
+`failed`, `unclear` and a `published` with a `warning` carry a `reason`, and so does an `EngineError` with code `platform` (and `reconnect`). The engine assigns it from structured signals only: the exception class a provider throws (`RefreshToken`, `Disconnect`), a provider's own error code (Graph's numeric `error.code`, an AT Protocol error name such as `RateLimitExceeded`), and the HTTP status. It is never taken from a platform's text; with no structured signal it is `unknown`.
+
+| `reason` | From |
+|---|---|
+| `auth` | HTTP 401; Graph 190, 102, 463, 467; AT `AuthRequired`, `AuthenticationRequired`, `ExpiredToken`, `InvalidToken`, `AccountDeactivated`; a `RefreshToken` or `Disconnect` |
+| `permission` | HTTP 403; Graph 10, 200, 210, 230; a refused or partial grant at connect |
+| `not_found` | HTTP 404, 410; AT `RecordNotFound` |
+| `duplicate` | HTTP 409; Graph 506 |
+| `media_too_large` | HTTP 413; AT `BlobTooLarge` |
+| `media_rejected` | HTTP 415; Graph 324, 352 |
+| `rate_limited` | HTTP 429; Graph 4, 17, 32, 613; AT `RateLimitExceeded` |
+| `policy` | Graph 368; AT `AccountTakedown` |
+| `server_error` | HTTP 5xx; Graph 1, 2 |
+| `network` | no answer |
+| `too_long` | reserved: no platform reports it in a structured way today |
+| `unknown` | anything else |
+
+`retry` keeps its own `reason` (`rate_limit` or `network`).
 
 ### Errors
 
@@ -178,7 +202,7 @@ Methods that return tokens or steps throw when they cannot. Over RPC the caller 
 | `not_supported` | The platform has no such API (e.g. LinkedIn metrics) |
 | `expired` | A sealed blob is expired, tampered with, or for something else; start again |
 | `reconnect` | The platform cannot refresh this channel's tokens: connect it again |
-| `platform` | The platform refused or failed (message says what it said; a failed connect login, page listing or token refresh says only that it failed, since the platform's answer may hold a new token) |
+| `platform` | The platform refused or failed. The message is fixed text (the platform, what failed, the HTTP status); `reason` (added) says why |
 
 ### Metrics
 
@@ -206,6 +230,7 @@ The first version of this interface could not express everything the providers d
 7. `fetchMetrics` throws `EngineError` `not_supported` for platforms without metrics.
 8. `AppCredentials` (`{ clientId, clientSecret }`), and an optional `app?: AppCredentials` on `publish`, `continuePublish`, `checkStatus`, `refreshToken`, `connectStart`, `connectStep` and `fetchMetrics`: a per-call developer app (see [Per-call app credentials](#per-call-app-credentials)).
 9. `checkStatus` looks a post up only by its `externalId`. `text` and `since` are still accepted but unused: without an id the answer is always `unknown`. `missing` comes only from X by id; Mastodon, Bluesky, Facebook, Instagram and LinkedIn by id answer `live` or `unknown`. `live` no longer carries `externalId`.
+10. (changed) `error`, `warning` and `EngineError` messages are fixed text, never the platform's words (they used to quote what the platform said). (added) `reason` on `failed`, `unclear`, `published` with a `warning`, and `EngineError` (see [Reasons](#reasons)). A call handed a credential it cannot inspect answers `unclear` instead of `published`.
 
 ## Deploy
 

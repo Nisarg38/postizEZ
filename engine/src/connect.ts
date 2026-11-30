@@ -2,10 +2,10 @@
 // (generateAuthUrl / authenticate / pages / fetchPageInformation, Mastodon's
 // app registration, Bluesky's app-password login); the state between steps is
 // sealed into `context` instead of being stored.
-import { errText } from '../../src/platforms/publish';
 import { appOf, appScope, withEnv } from './appkeys';
-import { EngineError, clean as cleanResult, contains, cut, withQuiet } from './errors';
-import { blueskyService, platformOf, providerFor, publicHost } from './platforms';
+import { EngineError, clean as cleanResult, contains, withQuiet } from './errors';
+import { reasonOf, say } from './reasons';
+import { blueskyService, lastSignal, platformOf, providerFor, publicHost } from './platforms';
 import { expiry } from './publish';
 import { seal, unseal } from './seal';
 import type { AppCredentials, ChannelTokens, ConnectedAccount, ConnectResult, ConnectStep, Platform } from './types';
@@ -114,10 +114,9 @@ export async function connectStart(env: Env, platformIn: unknown, redirectUri: s
   const p = providerFor(platform, env as any, keys);
   if (platform === 'bluesky') return next(env, platform, redirectUri, blueskyForm(), { phase: 'bluesky' });
   if (platform === 'mastodon') return next(env, platform, redirectUri, instanceForm(), { phase: 'instance' });
-  // Inside the app's scope throughout, so an error message has its secret cut out before it is shortened.
   return withEnv(keys, async () => {
     const { url, codeVerifier, state } = await withRedirectBase(base, () => p.generateAuthUrl()).catch((err) => {
-      throw new EngineError('platform', `${platform} did not start the login: ${errText(err)}`);
+      throw new EngineError('platform', say.failed(platform, 'login start', lastSignal()), reasonOf(lastSignal(), err));
     });
     return next(env, platform, redirectUri, { kind: 'redirect', url }, { phase: 'oauth', state, codeVerifier, ...(app ? { app } : {}) });
   });
@@ -134,16 +133,11 @@ export async function connectStep(env: Env, platformIn: unknown, redirectUri: st
   const ctx = await unseal<Ctx>(env.ENGINE_SECRET, 'connect', bind(platform, redirectUri), context);
   if (given && !sameApp(given, ctx.app)) throw new EngineError('invalid', 'this connect was started with another app credential (or none); start again');
   const keys = appScope(platform, ctx.app);
-  // The sealed app's secret is cut out of anything this step returns or throws, even when the request did not carry it.
+  // What the step returns is checked against the sealed app's secret and the Mastodon app's client secret
+  // (registered during this connect), even when the request did not carry them.
   const secret = ctx.app?.clientSecret || '';
-  try {
-    // The Mastodon app's client secret (registered during this connect, kept in the sealed context) is cut out of messages too.
-    const client = (ctx as { client?: Client }).client;
-    return cleanResult(await withQuiet([client?.client_secret], () => withEnv(keys, () => stepWith(env, platform, redirectUri, base, providerFor(platform, env as any, keys), ctx, answerIn))), secret, [client?.client_secret]);
-  } catch (err: any) {
-    if (err instanceof Error) err.message = cut(err.message, secret);
-    throw err;
-  }
+  const client = (ctx as { client?: Client }).client;
+  return cleanResult(await withQuiet([client?.client_secret], () => withEnv(keys, () => stepWith(env, platform, redirectUri, base, providerFor(platform, env as any, keys), ctx, answerIn))), secret, [client?.client_secret]);
 }
 
 async function stepWith(env: Env, platform: Platform, redirectUri: string, base: string, p: ReturnType<typeof providerFor>, ctx: Ctx, answerIn: unknown): Promise<ConnectResult> {
@@ -159,8 +153,13 @@ async function stepWith(env: Env, platform: Platform, redirectUri: string, base:
       if (!handle || !password) return next(env, platform, redirectUri, blueskyForm('Enter your handle and an app password.'), ctx);
       if (!service) return next(env, platform, redirectUri, blueskyForm('The server must be a public host name, e.g. bsky.social.'), ctx);
       const code = Buffer.from(JSON.stringify({ service, identifier: handle, password })).toString('base64');
-      const auth = await p.authenticate({ code, codeVerifier: '' }).catch((err) => errText(err));
-      if (typeof auth === 'string') return next(env, platform, redirectUri, blueskyForm(auth.startsWith('Invalid') ? 'Bluesky did not accept that handle and app password.' : auth), ctx);
+      const auth = await p.authenticate({ code, codeVerifier: '' }).catch(() => null);
+      if (!auth || typeof auth === 'string') {
+        // Re-asked with fixed text, from the login's status and AT Protocol error name only.
+        const sig = lastSignal();
+        const refused = sig?.status === 401 || sig?.code === 'AuthenticationRequired' || sig?.code === 'AuthRequired';
+        return next(env, platform, redirectUri, blueskyForm(refused ? 'Bluesky did not accept that handle and app password.' : `${say.failed('Bluesky', 'login', sig)}. Try again.`), ctx);
+      }
       return done(
         clean({ accessToken: auth.accessToken, refreshToken: auth.refreshToken, extra: { service, identifier: handle, appPassword: password } }),
         publicAccount({ externalId: String(auth.id), name: auth.name, username: auth.username, picture: auth.picture }, credentials(auth.accessToken, auth.refreshToken, password))
@@ -185,20 +184,21 @@ async function stepWith(env: Env, platform: Platform, redirectUri: string, base:
     }
 
     case 'oauth': {
-      if (answer.error || answer.denied) throw new EngineError('platform', `${platform} said: ${answer.error_description || answer.error || 'access denied'}`);
+      if (answer.error || answer.denied) throw new EngineError('platform', `${platform} did not grant access`, 'permission');
       const state = answer.state || answer.oauth_token || ''; // X (OAuth 1.0a) answers with oauth_token / oauth_verifier
       const code = answer.code || answer.oauth_verifier || '';
       if (!code || !state || state !== ctx.state) throw new EngineError('expired', 'This login does not match the one that was started. Start again.');
       const auth = await withRedirectBase(base, () => p.authenticate({ code, codeVerifier: ctx.codeVerifier }, ctx.client)).catch((err) => {
         // Fixed text: the failure may come after the token exchange, and the platform's message could echo the new token.
-        throw new EngineError('platform', `${platform} login failed; start the connect again`);
+        throw new EngineError('platform', `${say.failed(platform, 'login', lastSignal())}; start the connect again`, reasonOf(lastSignal(), err));
       });
-      if (typeof auth === 'string') throw new EngineError('platform', auth);
+      // Postiz answers some refusals (missing permissions) with a message instead of an error: fixed text here.
+      if (typeof auth === 'string') throw new EngineError('platform', `${platform} did not grant the access the engine needs; start the connect again`, 'permission');
       if (p.isBetweenSteps) {
         // Facebook/Instagram: the login is a person; the channel is a Page or an Instagram account.
         // Fixed text: the request carried the user token, and the platform's message could echo it.
         const pages: any[] = await (p as any).pages(auth.accessToken).catch(() => {
-          throw new EngineError('platform', `${platform} did not list your pages; start the connect again`);
+          throw new EngineError('platform', `${say.failed(platform, 'page listing', lastSignal())}; start the connect again`, reasonOf(lastSignal()));
         });
         if (!pages.length) throw new EngineError('platform', platform === 'instagram' ? 'No Instagram professional account is linked to a Facebook Page you manage.' : 'No Facebook Page found for this login.');
         // Every public field is kept clear of the user token and of the Page tokens in this listing.
@@ -246,7 +246,7 @@ async function stepWith(env: Env, platform: Platform, redirectUri: string, base:
       if (!page) return next(env, platform, redirectUri, { kind: 'choose', title: 'Choose one of these', options, error: 'Pick one of the listed options.' }, ctx);
       // Fixed text: the request carried the user token, and the platform's message could echo it.
       const info = await p.fetchPageInformation!(ctx.token, { ...page, page: page.id } as any).catch(() => {
-        throw new EngineError('platform', `${platform} did not return that page; start the connect again`);
+        throw new EngineError('platform', `${say.failed(platform, 'page selection', lastSignal())}; start the connect again`, reasonOf(lastSignal()));
       });
       // The account returned must be the one chosen (a failed profile read can come back without an id).
       if (!info || (typeof info.id !== 'string' && typeof info.id !== 'number') || String(info.id) !== page.id) throw new EngineError('platform', `${platform} did not return that page; start the connect again`);

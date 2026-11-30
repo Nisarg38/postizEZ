@@ -882,7 +882,7 @@ test('a Reel whose cover upload fails is pending, then published with the warnin
   const done = await e.continuePublish({ channel: page, pending: r.pending });
   assert.equal(done.status, 'published', JSON.stringify(done));
   assert.equal(done.externalId, '7654321');
-  assert.match(done.warning, /cover not set/);
+  assert.equal(done.warning, 'the post is live on facebook, but its cover image was not set');
 });
 
 // ── Per-call app credentials ─────────────────────────────────────────────────
@@ -1112,7 +1112,7 @@ test('per-call app: diagnostics lose the secret (also encoded, also past 2000 ch
   route(/POST https:\/\/api\.(twitter|x)\.com\/2\/tweets/, () => json({ data: { id: APP_A.clientSecret, text: 'x' } }));
   // A post id carrying the secret: it may be live, but the id is not returned, so the post is checked by hand.
   const pub = await engine().publish({ channel: xch, post: { text: 'hi' }, app: APP_A });
-  assert.deepEqual(pub, { status: 'unclear', error: 'the platform answered with an unexpected post id; check the post by hand' });
+  assert.deepEqual(pub, { status: 'unclear', error: 'the platform answered with an unexpected post id; check the post by hand', reason: 'unknown' });
 
   const LI = { clientId: 'liClient01', clientSecret: 'liSecret==value12' };
   const e = engine();
@@ -1177,7 +1177,7 @@ test('per-call app: secrets cut at a truncation boundary, inside tokens, in carr
   assert.equal(r.status, 'pending');
   const done = await engine().continuePublish({ channel: page, pending: r.pending, app: { clientId: META_A.clientId, clientSecret: 'metaArotatedSecret01' } });
   assert.equal(done.status, 'published');
-  assert.match(done.warning, /cover not set/);
+  assert.equal(done.warning, 'the post is live on facebook, but its cover image was not set');
   assert.ok(!done.warning.includes(META_A.clientSecret), done.warning);
 
   // A malformed secret (a lone surrogate) is refused as invalid, not a crash.
@@ -1191,7 +1191,7 @@ test('the engine\'s own app secret is cut out of diagnostics, without a per-call
   const r = await engine().publish({ channel: xch, post: { text: 'hi' } });
   assert.equal(r.status, 'failed');
   assert.ok(!r.error.includes(env.X_API_SECRET), r.error);
-  assert.match(r.error, /consumer secret … rejected/);
+  assert.deepEqual(r, { status: 'failed', error: 'x refused the post (HTTP 403)', code: 'bad_body', reason: 'permission' });
 });
 
 test('Bluesky by id never answers missing, and does not sign in', async () => {
@@ -1270,7 +1270,7 @@ test('a channel credential echoed by a provider is cut out of warnings, also whe
   // Continued with a new token: only redaction before sealing can have cut the old one.
   const done = await engine().continuePublish({ channel: { ...page, tokens: { accessToken: 'EAAGrotatedtoken99999' } }, pending: r.pending });
   assert.equal(done.status, 'published');
-  assert.match(done.warning, /cover not set/);
+  assert.equal(done.warning, 'the post is live on facebook, but its cover image was not set');
   assert.ok(!done.warning.includes(pageToken), done.warning);
 });
 
@@ -1648,4 +1648,82 @@ test('UTF-8 and mixed escapes, oversized token answers, and classification on th
   // X: a not-found entry whose title or detail is not the documented one is not proof.
   route(/GET https:\/\/api\.x\.com\/2\/tweets\/111/, () => json({ errors: [{ type: 'https://api.twitter.com/2/problems/resource-not-found', resource_type: 'tweet', resource_id: '111', parameter: 'id', value: '111', title: 'Forbidden', detail: { status: 403 } }] }));
   assert.equal((await engine().checkStatus({ channel: xch, externalId: '111' })).status, 'unknown');
+});
+
+// ── The engine never returns a platform's own words ─────────────────────────
+
+test('no error, warning or thrown message ever carries text from a platform answer, on any method or platform', { timeout: 120_000 }, async () => {
+  const MARK = 'ZQ9PLATFORMWORDS';
+  const answers = [
+    (status) => json({ error: { message: MARK, type: MARK, code: 100, error_user_msg: MARK }, error_description: MARK, message: MARK, detail: MARK, title: MARK, errors: [{ message: MARK, detail: MARK }] }, status),
+    (status) => new Response(`<html><title>${MARK}</title>${MARK}</html>`, { status, headers: { 'content-type': 'text/html' } }),
+    (status) => text(`${MARK} ${MARK}`, status),
+  ];
+  const ig = { platform: 'instagram', externalId: 'ig1', tokens: { accessToken: 'a___b' } };
+  const liR = { ...li, tokens: { accessToken: 'old', refreshToken: 'rt' } };
+  const channels = [masto, bsky, xch, fb, ig, liR];
+  const ids = { mastodon: '555', bluesky: 'at://did:plc:me/app.bsky.feed.post/3k', x: '111', facebook: 'p1_1', instagram: 'm1', linkedin: 'urn:li:share:1' };
+  const seen = [];
+  const collect = async (promise) => {
+    try {
+      const r = await promise;
+      seen.push(r?.error, r?.warning, r?.step?.error);
+    } catch (err) {
+      seen.push(err?.message);
+    }
+  };
+  for (const status of [400, 401, 500]) {
+    for (const answer of answers) {
+      reset();
+      route(/.*/, () => answer(status));
+      const e = engine();
+      for (const channel of channels) {
+        await collect(e.publish({ channel, post: { text: 'hello' } }));
+        await collect(e.publish({ channel, post: { text: 'hello', media: [{ url: 'https://cdn.example.com/a.jpg', type: 'image' }] } }));
+        await collect(e.checkStatus({ channel, externalId: ids[channel.platform] }));
+        await collect(e.refreshToken({ channel: { ...channel, tokens: { ...channel.tokens, refreshToken: 'rt-0123456789' } } }));
+        await collect(e.fetchMetrics({ channel, externalIds: [ids[channel.platform]] }));
+      }
+      for (const platform of ['x', 'linkedin', 'facebook', 'instagram', 'bluesky', 'mastodon']) {
+        const start = await e.connectStart({ platform, redirectUri: redirect(platform) }).catch((err) => (seen.push(err.message), null));
+        if (!start) continue;
+        const state = start.step.kind === 'redirect' ? new URL(start.step.url).searchParams.get('state') || new URL(start.step.url).searchParams.get('oauth_token') : '';
+        const answer = platform === 'bluesky' ? { handle: 'me.bsky.social', appPassword: 'pw-0123456789' } : platform === 'mastodon' ? { instance: 'social.example.org' } : { code: 'c', state, oauth_token: state, oauth_verifier: 'v' };
+        await collect(e.connectStep({ platform, redirectUri: redirect(platform), context: start.context, answer }));
+        await collect(e.connectStep({ platform, redirectUri: redirect(platform), context: start.context, answer: { error: MARK, error_description: MARK, state } }));
+      }
+    }
+  }
+  const leaked = seen.filter((s) => typeof s === 'string' && s.includes(MARK));
+  assert.deepEqual(leaked, []);
+  assert.ok(seen.filter((s) => typeof s === 'string').length > 100, 'the calls produced diagnostics to check');
+});
+
+test('reason codes come from structured signals only', async () => {
+  const fail = async (channel, reply) => {
+    reset();
+    if (channel.platform === 'bluesky') bskyLogin();
+    route(/POST https:\/\/(social\.example\.org\/api\/v1\/statuses|graph\.facebook\.com\/v[\d.]+\/p1\/feed|api\.(twitter|x)\.com\/2\/tweets|bsky\.social\/xrpc\/com\.atproto\.repo\.createRecord)/, reply);
+    return engine().publish({ channel, post: { text: 'hello' } });
+  };
+  // HTTP status.
+  assert.equal((await fail(masto, () => json({ error: 'x' }, 403))).reason, 'permission');
+  assert.equal((await fail(xch, () => json({ title: 'Unauthorized' }, 401))).reason, 'auth');
+  assert.equal((await fail(masto, () => json({ error: 'x' }, 413))).reason, 'media_too_large');
+  // Graph's numeric codes, whatever the text says.
+  assert.equal((await fail(fb, () => json({ error: { message: 'blocked', code: 368 } }, 400))).reason, 'policy');
+  assert.equal((await fail(fb, () => json({ error: { message: 'duplicate', code: 506 } }, 400))).reason, 'duplicate');
+  assert.equal((await fail(fb, () => json({ error: { message: 'too long, duplicate, spam', code: 100 } }, 400))).reason, 'unknown', 'no structured signal: unknown, never guessed from the text');
+  // AT Protocol error names.
+  assert.equal((await fail(bsky, () => json({ error: 'BlobTooLarge', message: 'x' }, 400))).reason, 'media_too_large');
+  // The text is fixed: the platform, the outcome and the status.
+  const r = await fail(masto, () => json({ error: 'Text too long, or whatever' }, 422));
+  assert.deepEqual(r, { status: 'failed', error: 'mastodon refused the post (HTTP 422)', code: 'bad_body', reason: 'unknown' });
+});
+
+test('a call handed a credential it cannot inspect answers unclear, never published with platform ids', async () => {
+  route(/POST https:\/\/bsky\.social\/xrpc\/com\.atproto\.server\.createSession/, () => json({ accessJwt: 'big-session-jwt-0123456789abcdef', refreshJwt: 'r'.repeat(20), handle: 'me.bsky.social', did: 'did:plc:me', active: true, pad: 'x'.repeat(70_000) }));
+  route(/POST https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.createRecord/, () => json({ uri: 'at://did:plc:me/app.bsky.feed.post/3kbig', cid: CID }));
+  const r = await engine().publish({ channel: bsky, post: { text: 'Hello sky' } });
+  assert.deepEqual(r, { status: 'unclear', error: 'the platform handed out a credential the engine could not inspect; check the post by hand', reason: 'unknown' });
 });

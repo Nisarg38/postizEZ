@@ -1,7 +1,9 @@
-// Errors the engine throws, the redaction applied to every message it returns,
-// and the one log line it writes per call.
+// Errors the engine throws, the credential checks applied to the ids, URLs,
+// profile fields and tokens it returns, and the one log line it writes per call.
+// Its messages are fixed text (see reasons.ts): no platform words reach them,
+// so there is nothing to redact in them.
 import { AsyncLocalStorage } from 'node:async_hooks';
-import type { EngineErrorCode } from './types';
+import type { EngineErrorCode, Reason } from './types';
 
 /** The current call's channel credentials (tokens, app password), cut out of every message the call builds. */
 const quiet = new AsyncLocalStorage<string[]>();
@@ -39,22 +41,12 @@ const isTainted = () => {
   return !!store && tainted.has(store);
 };
 
+/** `message` is always the engine's own text; `reason` (added) says why, when the platform refused or failed. */
 export class EngineError extends Error {
-  constructor(public readonly code: EngineErrorCode, message: string) {
-    super(`[${code}] ${redact(message)}`);
+  constructor(public readonly code: EngineErrorCode, message: string, public readonly reason?: Reason) {
+    super(`[${code}] ${message}`);
     this.name = 'EngineError';
   }
-}
-
-/** Strips anything token-shaped from text that goes back to the caller. */
-export function redact(text: string): string {
-  if (isTainted()) return WITHHELD;
-  // The call's app secrets first, before anything is cut short.
-  return [...secrets(), ...quieted()].reduce((t, sec) => cut(t, sec), String(text))
-    .replace(/(access_token|refresh_token|client_secret|oauth_token_secret|oauth_verifier|password|appPassword|code)=[^&\s"']+/gi, '$1=…')
-    .replace(/(Bearer|OAuth)\s+[\w.~+/=-]{8,}/g, '$1 …')
-    .replace(/"(access_?token|refresh_?token|accessJwt|refreshJwt|password|client_secret)"\s*:\s*"[^"]*"/gi, '"$1":"…"')
-    .slice(0, 2000);
 }
 
 /** The current call's app secrets (registered by appkeys.ts). */
@@ -115,53 +107,39 @@ function readings(v: string): string[] {
       cur = next;
     }
   }
+  for (const x of [...out]) out.add(x.replace(/\+/g, ' '));
   for (const x of [...out]) out.add(x.normalize('NFKC'));
   return [...out];
 }
 
 /** Does this text hold the credential, in any of those readings? */
 export function contains(text: string, secret: string): boolean {
+  // A field this long is not worth reading through every escape: it is treated as carrying one (left out).
+  if (String(text).length > 16_384) return true;
   return !!secret && readings(String(text)).some((x) => x.includes(secret));
-}
-
-/** What a diagnostic becomes when a credential in it cannot be cut out exactly. */
-const WITHHELD = 'details withheld (they held a credential)';
-
-/**
- * Cuts a secret out of text, as written and URL- or form-encoded, and the
- * start of one left at the end of text that was cut short elsewhere. If the
- * secret can still be read in it some other way, the whole text is withheld.
- */
-export function cut(text: string, secret: unknown): string {
-  if (typeof secret !== 'string' || !secret) return text;
-  let out = String(text);
-  for (const form of formsOf(secret)) {
-    out = out.split(form).join('…');
-    for (let k = Math.min(form.length - 1, out.length); k >= 3; k--) {
-      if (out.endsWith(form.slice(0, k))) {
-        out = out.slice(0, -k) + '…';
-        break;
-      }
-    }
-  }
-  return contains(out, secret) ? WITHHELD : out;
 }
 
 /** Does any string in this value (tokens, at any depth) contain the secret, as written or encoded? */
 const carries = (v: unknown, secret: string): boolean =>
   typeof v === 'string' ? formsOf(secret).some((f) => v.includes(f)) || contains(v, secret) : !!v && typeof v === 'object' && Object.values(v).some((x) => carries(x, secret));
 
-/** Cuts the secret out of a result's diagnostics (ids, URLs and sealed blobs untouched); refuses tokens that carry it. */
+/**
+ * Checks what a result hands back: tokens carrying a known secret are refused; ids, URLs and profile
+ * fields carrying a known credential are left out (optional ones) or refused (required ones); and a
+ * call that was handed a credential it could not read returns no platform ids or URLs at all.
+ */
 export function clean<R>(r: R, secret: string, also: unknown[] = []): R {
   if (!r || typeof r !== 'object') return r;
   const o: any = r;
   // Tokens are checked against the call's app secret and the engine's own (whether or not the call passed an app).
   const tokens = o.step?.tokens ?? (typeof o.accessToken === 'string' ? o : o.tokens);
-  if (tokens && [secret, ...also, ...secrets()].some((s) => typeof s === 'string' && s.length > 0 && carries(tokens, s))) throw new EngineError('platform', 'the platform returned an unexpected token');
+  if (tokens && [secret, ...also, ...secrets()].some((s) => typeof s === 'string' && s.length > 0 && carries(tokens, s))) throw new EngineError('platform', 'the platform returned an unexpected token', 'unknown');
   const out = { ...o };
   const all = [secret, ...also, ...secrets(), ...quieted()].filter((x): x is string => typeof x === 'string' && x.length > 0);
-  const scrub = (t: string) => (isTainted() ? WITHHELD : all.reduce((x, sec) => cut(x, sec), t));
-  for (const k of ['error', 'warning']) if (typeof out[k] === 'string') out[k] = scrub(out[k]);
+  if (isTainted()) {
+    if (out.status === 'published') return { status: 'unclear', error: 'the platform handed out a credential the engine could not inspect; check the post by hand', reason: 'unknown' } as any;
+    if (out.step?.kind === 'done') throw new EngineError('platform', 'the platform handed out a credential the engine could not inspect; start the connect again', 'unknown');
+  }
   // Addresses and profile fields the platform sent back: an optional one carrying a known credential is
   // left out; a required one (a login address, a name or id) makes the call fail.
   // The tokens this result hands over count too: they belong in `tokens`, nowhere else.
@@ -169,12 +147,11 @@ export function clean<R>(r: R, secret: string, also: unknown[] = []): R {
   // Checked in every reading (a credential can be encoded any way in a URL).
   const has = (v: unknown) => typeof v === 'string' && [...all, ...handed].some((c) => carries(v, c));
   // A published post whose id carries a credential: it may be live, but its id cannot be returned.
-  if (out.status === 'published' && has(out.externalId)) return { status: 'unclear', error: 'the platform answered with an unexpected post id; check the post by hand' } as any;
-  const refuse = () => new EngineError('platform', 'the platform returned an unexpected value');
+  if (out.status === 'published' && has(out.externalId)) return { status: 'unclear', error: 'the platform answered with an unexpected post id; check the post by hand', reason: 'unknown' } as any;
+  const refuse = () => new EngineError('platform', 'the platform returned an unexpected value', 'unknown');
   if (out.url !== undefined && (typeof out.url !== 'string' || has(out.url))) delete out.url;
   if (out.step && typeof out.step === 'object') {
     const step = { ...out.step };
-    if (typeof step.error === 'string') step.error = scrub(step.error);
     if (has(step.url)) throw refuse();
     if (step.account && typeof step.account === 'object') {
       const acc = { ...step.account };

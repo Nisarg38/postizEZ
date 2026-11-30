@@ -50,6 +50,24 @@ export type ValidateResult = { ok: true } | { ok: false; errors: string[] };
 export type FailureCode = 'refresh_token' | 'disconnected' | 'bad_body' | 'invalid';
 
 /**
+ * (added) Why something went wrong, in a fixed vocabulary the engine assigns
+ * itself, from structured signals only (the exception class a provider
+ * throws, a provider's numeric or enumerated error code, the HTTP status),
+ * never from a platform's text. `unknown` when there is no such signal.
+ *   too_long, media_rejected, media_too_large  the post or its media
+ *   duplicate                                   the platform has this post already
+ *   rate_limited                                too many requests
+ *   auth, permission                            the token, or what it may do
+ *   not_found                                   the thing asked for is not there
+ *   policy                                      the platform's rules refused it
+ *   server_error, network                       the platform or the connection failed
+ *   unknown                                     no structured signal
+ */
+export type Reason =
+  | 'too_long' | 'media_rejected' | 'media_too_large' | 'duplicate' | 'rate_limited'
+  | 'auth' | 'permission' | 'not_found' | 'policy' | 'server_error' | 'network' | 'unknown';
+
+/**
  * Publish outcome. Only `retry` may be tried again (rate limits, brief network
  * failures). `unclear` means the post may or may not be live: the app marks it
  * for a check and never re-posts it.
@@ -60,13 +78,16 @@ export type FailureCode = 'refresh_token' | 'disconnected' | 'bad_body' | 'inval
  * answer was lost is `unclear`, like a lost publish.
  * (added) `warning` on `published`: live, but a follow-up step failed (e.g. a cover image).
  * (added) `code` on `failed`.
+ * (changed) `error` and `warning` are fixed text from the platform name, the outcome and the HTTP
+ * status, never the platform's own words. (added) `reason` on `failed`, `unclear` and a `published`
+ * with a `warning`: see Reason. (`retry` keeps its own `reason`.)
  */
 export type PublishResult =
-  | { status: 'published'; externalId: string; url?: string; tokens?: ChannelTokens; warning?: string }
+  | { status: 'published'; externalId: string; url?: string; tokens?: ChannelTokens; warning?: string; reason?: Reason }
   | { status: 'pending'; pending: string; retryAfterMs: number }
   | { status: 'retry'; reason: 'rate_limit' | 'network'; retryAfterMs?: number }
-  | { status: 'failed'; error: string; code?: FailureCode }
-  | { status: 'unclear'; error: string };
+  | { status: 'failed'; error: string; code?: FailureCode; reason?: Reason }
+  | { status: 'unclear'; error: string; reason?: Reason };
 
 /**
  * `live`: the platform returned the post by its id (and, for Facebook, it is published).
@@ -152,6 +173,7 @@ export interface Engine {
  * What the engine throws (from refreshToken, connectStart/Step, fetchMetrics,
  * and for malformed requests). Over RPC the caller gets an Error whose `name`
  * is "EngineError" and whose `code` is one of these; the message also starts
- * with "[code]".
+ * with "[code]". (changed) The message is fixed text, never the platform's
+ * words. (added) A `reason` (see Reason) when the platform refused or failed.
  */
 export type EngineErrorCode = 'invalid' | 'not_configured' | 'not_supported' | 'expired' | 'reconnect' | 'platform';

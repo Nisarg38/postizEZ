@@ -5,10 +5,11 @@
 // multi-step call needs is sealed and handed back to the caller.
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import { appScope, withEnv } from './appkeys';
-import { clean, cut, log, redact, withQuiet } from './errors';
+import { clean, log, withQuiet } from './errors';
+import { httpOf, reasonOf } from './reasons';
 import { EngineError } from './errors';
 import { requireSecret } from './seal';
-import { ENGINE_PLATFORMS, accountOf, platformOf, providerFor } from './platforms';
+import { ENGINE_PLATFORMS, accountOf, lastSignal, platformOf, providerFor, tracked } from './platforms';
 import { validatePost, withDefaults } from '../../src/platforms';
 import { connectStart, connectStep } from './connect';
 import { NO_ID, checkStatus, fetchMetrics } from './lookup';
@@ -18,17 +19,17 @@ import type * as T from './types';
 export type * from './types';
 
 /**
- * Runs one call, inside its app's scope (if it passed `app`), with a single
- * log line of method, platform and outcome. The app's secret is cut out of the
- * call's diagnostics (`error`, `warning`, a step's `error`, a thrown message);
- * ids, URLs and sealed blobs are never rewritten. A token that contains the
- * secret is refused rather than returned.
+ * Runs one call with a single log line of method, platform and outcome. The
+ * call's messages are the engine's own fixed text; what it hands back (ids,
+ * URLs, profile fields, tokens) is checked against every credential the call
+ * knows (see clean). Requests it makes are tracked, so a refusal's HTTP status
+ * and provider code can give the reason.
  */
 async function call<R>(method: string, platform: unknown, fn: () => Promise<R>, outcome: (r: R) => string = () => 'ok', app?: unknown, channel?: unknown): Promise<R> {
-  return withQuiet(channelValues(channel), () => run(method, platform, fn, outcome, app));
+  return withQuiet(channelValues(channel), () => tracked(() => run(method, platform, fn, outcome, app)));
 }
 
-/** A channel's credentials, to cut out of the call's messages: its tokens (and their parts) and app password. */
+/** A channel's credentials, checked against what the call returns: its tokens (and their parts) and app password. */
 function channelValues(channel: unknown): unknown[] {
   const t: any = channel && typeof channel === 'object' ? (channel as any).tokens : undefined;
   if (!t || typeof t !== 'object') return [];
@@ -45,11 +46,9 @@ async function run<R>(method: string, platform: unknown, fn: () => Promise<R>, o
     return r;
   } catch (err: any) {
     log(method, p, err instanceof EngineError ? `error:${err.code}` : 'error');
-    if (err instanceof EngineError) {
-      err.message = redact(cut(err.message, secret));
-      throw err;
-    }
-    throw new EngineError('platform', cut(err?.message || String(err), secret));
+    if (err instanceof EngineError) throw err;
+    // Not the engine's own error: its message may hold the platform's words, so it is not passed on.
+    throw new EngineError('platform', `${p} call failed${httpOf(lastSignal())}`, reasonOf(lastSignal(), err));
   }
 }
 
