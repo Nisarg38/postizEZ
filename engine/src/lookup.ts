@@ -32,6 +32,8 @@ class Unknown extends Error {
   }
 }
 
+const NO_ID = 'a post can be checked only by its externalId; without one, check it by hand';
+
 type Answer = { status: number; body: any; json: boolean; hops: number };
 
 const isObj = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -60,7 +62,8 @@ async function get(url: string, headers: Record<string, string> = {}, follow = t
     }
     const type = res.headers.get('content-type') || '';
     // A problem document (RFC 9457) is an error, whatever else it says.
-    const json = JSON_TYPE.test(type) && !/^application\/problem\+json/i.test(type);
+    // One media type only: repeated headers (joined with commas) are ambiguous, never JSON proof.
+    const json = !type.includes(',') && JSON_TYPE.test(type) && !/^application\/problem\+json/i.test(type);
     const raw = await res.text().catch(() => {
       throw new Unknown(res.status);
     });
@@ -174,6 +177,9 @@ const instanceOf = (ch: ChannelRef) => JSON.parse(accountOf(ch).customInstanceDe
 const graphToken = (ch: ChannelRef) => (ch.platform === 'instagram' ? ch.tokens.accessToken.split('___')[0] : ch.tokens.accessToken);
 
 export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string): Promise<StatusResult> {
+  // Without its id a post is never confirmed: a search by text cannot tell a post from another with the
+  // same words (platforms restyle text, links and mentions), so the caller checks it by hand. Nothing is read.
+  if (externalId === undefined || externalId === null || externalId === '') return { status: 'unknown', error: NO_ID };
   const a = accountOf(ch);
   const token = graphToken(ch);
   const live = (url?: unknown): StatusResult => ({ status: 'live', ...(isStr(url) ? { url } : {}) });
@@ -254,9 +260,7 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string)
         }
       }
     }
-    // Without its id a post is never confirmed: a search by text cannot tell a post from another with the
-    // same words (platforms restyle text, links and mentions), so the caller checks it by hand.
-    return { status: 'unknown', error: 'a post can be checked only by its externalId; without one, check it by hand' };
+    return { status: 'unknown', error: NO_ID };
   } catch (err: any) {
     if (err instanceof EngineError) throw err;
     const status = err instanceof Unknown ? err.status : undefined;

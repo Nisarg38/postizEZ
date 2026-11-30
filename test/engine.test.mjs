@@ -1498,3 +1498,27 @@ test('Meta connect: no public field or error carries the user or Page token; pro
   assert.equal(mdone.step.account.picture, undefined);
   assert.doesNotMatch(JSON.stringify(mdone.step.account), /fresh-token/);
 });
+
+test('repeated content types are never JSON proof; a lookup without an id never throws on channel details', async () => {
+  const body = JSON.stringify({ id: '820', status: 404, content: 'x', created_at: '2026-11-30T10:00:00Z', account: { id: '1099' } });
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/820/, () => new Response(body, { headers: [['content-type', 'application/json; charset=utf-8'], ['content-type', 'application/problem+json']] }));
+  assert.equal((await engine().checkStatus({ channel: masto, externalId: '820' })).status, 'unknown');
+  // A stored channel missing its server: without a post id the answer is still unknown, and nothing is read.
+  const broken = { platform: 'mastodon', externalId: '1099@social.example.org', tokens: { accessToken: 'masto-access' } };
+  assert.equal((await engine().checkStatus({ channel: broken, text: 'Hello' })).status, 'unknown');
+  assert.equal(requests.filter((q) => /820/.test(q.url) === false).length, 0);
+});
+
+test('connect Instagram: a selected account that comes back without its id is an error, not done', async () => {
+  const e = engine();
+  const start = await e.connectStart({ platform: 'instagram', redirectUri: redirect('instagram') });
+  const q = query(start.step.url);
+  metaLogin(q.scope);
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/oauth\/access_token\?client_id/, () => json({ access_token: 'short-user' }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/me\/accounts/, () => json({ data: [{ id: 'p1', name: 'Page One', instagram_business_account: { id: 'ig1' } }] }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/ig1\?fields=name,profile_picture_url/, () => json({ name: 'IG One' }));
+  const choose = await e.connectStep({ platform: 'instagram', redirectUri: redirect('instagram'), context: start.context, answer: { code: 'c', state: q.state } });
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1\?fields=access_token/, () => json({ access_token: 'ig-page-token', name: 'Page One' }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/ig1\?fields=username/, () => json({ error: { message: 'permission denied', code: 10 } }, 400));
+  await rejects(e.connectStep({ platform: 'instagram', redirectUri: redirect('instagram'), context: choose.context, answer: { choice: 'ig1' } }), 'platform');
+});

@@ -248,6 +248,8 @@ async function stepWith(env: Env, platform: Platform, redirectUri: string, base:
       const info = await p.fetchPageInformation!(ctx.token, { ...page, page: page.id } as any).catch(() => {
         throw new EngineError('platform', `${platform} did not return that page; start the connect again`);
       });
+      // The account returned must be the one chosen (a failed profile read can come back without an id).
+      if (!info || (typeof info.id !== 'string' && typeof info.id !== 'number') || String(info.id) !== page.id) throw new EngineError('platform', `${platform} did not return that page; start the connect again`);
       // Instagram's token is Postiz's "<page token>___<user token>"; both parts must be there.
       if (!info?.access_token || String(info.access_token).split('___').some((t) => !t || t === 'undefined')) throw new EngineError('platform', `${platform} gave no token for that page; you may need a full role on it`);
       // Page tokens from a long-lived user token don't expire.
