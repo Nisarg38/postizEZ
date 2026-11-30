@@ -227,7 +227,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   }
   await rememberIssued(u, res);
   // The structured code is read from 4xx answers only (status alone decides 3xx, 408 and 5xx), from the provider it belongs to.
-  const code = s && res.status >= 400 && res.status < 500 && res.status !== 408 ? await providerCode(u, res) : {};
+  const code = s && res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429 ? await providerCode(u, res) : {};
   if (s && !res.ok) s.signal = { status: res.status, ...code };
   if (s && publishing) {
     if (res.status >= 500 || res.status === 408 || (res.status >= 300 && res.status < 400)) {
@@ -251,7 +251,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
  * At most 64 KB of a copy of an answer, parsed as JSON, within 2 seconds. `ok` false when it is larger,
  * slower, unreadable or not JSON. The provider still gets the whole body (it reads the original).
  */
-async function readJson(res: Response): Promise<{ ok: boolean; body?: any }> {
+async function readJson(res: Response, cap = 65_536): Promise<{ ok: boolean; body?: any }> {
   if (!res.body) return { ok: true };
   const reader = res.clone().body!.getReader();
   const chunks: Uint8Array[] = [];
@@ -261,7 +261,7 @@ async function readJson(res: Response): Promise<{ ok: boolean; body?: any }> {
       const { done, value } = await reader.read();
       if (done) return true;
       size += value.byteLength;
-      if (size > 65_536) return false;
+      if (size > cap) return false;
       chunks.push(value);
     }
   };
@@ -289,13 +289,23 @@ async function readJson(res: Response): Promise<{ ok: boolean; body?: any }> {
  * call: it then returns no platform ids, URLs or profile fields (see clean).
  */
 async function rememberIssued(u: URL, res: Response) {
-  if (!/token|session|oauth|getServiceAuth/i.test(u.pathname)) return;
-  const { ok, body } = await readJson(res);
+  const last = u.pathname.split('/').pop() || '';
+  const graph = u.hostname === 'graph.facebook.com' || u.hostname === 'graph.instagram.com';
+  // Token endpoints only (not, say, a media file whose path happens to contain "session"):
+  // AT Protocol sessions and service auth, OAuth token exchanges; and Graph's Page listings, which
+  // carry each Page's token.
+  const issuing = /^com\.atproto\.server\.(createSession|refreshSession|getServiceAuth)$/.test(last) || /^(token|access_?token|accessToken)$/i.test(last) || /\/oauth\//i.test(u.pathname);
+  const pages = graph && last === 'accounts';
+  if (!issuing && !pages) return;
+  // Page listings run larger than token answers (a picture per Page): up to 1 MB.
+  const { ok, body } = await readJson(res, pages ? 1_048_576 : 65_536);
   if (!ok) {
     if (res.ok) taint();
     return;
   }
-  if (body && typeof body === 'object') remember([body.access_token, body.refresh_token, body.id_token, body.accessJwt, body.refreshJwt, body.token]);
+  if (!body || typeof body !== 'object') return;
+  remember([body.access_token, body.refresh_token, body.id_token, body.accessJwt, body.refreshJwt, body.token]);
+  if (pages && Array.isArray(body.data)) remember(body.data.map((pg: any) => pg?.access_token));
 }
 
 /**

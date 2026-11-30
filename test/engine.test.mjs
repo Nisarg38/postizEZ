@@ -1767,3 +1767,41 @@ test('credential capture: any media type; refresh token types; no echoed platfor
   route(/POST https:\/\/social\.example\.org\/api\/v1\/statuses/, () => json({ error: 'BlobTooLarge' }, 422));
   assert.equal((await engine().publish({ channel: masto, post: { text: 'hello' } })).reason, 'unknown');
 });
+
+test('sibling Page tokens, a rotated refresh token twice, oversized channel tokens, and media paths', async () => {
+  // Facebook: the final step's picture carrying another Page's token (from the same listing) is left out.
+  const B = 'page-b-token-abcdefghijkl';
+  const e = engine();
+  const st = await e.connectStart({ platform: 'facebook', redirectUri: redirect('facebook') });
+  const q = query(st.step.url);
+  metaLogin(q.scope);
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/me\/accounts/, () => json({ data: [
+    { id: 'pA', name: 'Page A', access_token: 'page-a-token-abcdefghijkl', picture: { data: { url: `https://fb.example.com/a.jpg?t=${B}` } } },
+    { id: 'pB', name: 'Page B', access_token: B },
+  ] }));
+  const choose = await e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: st.context, answer: { code: 'c', state: q.state } });
+  const done = await e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: choose.context, answer: { choice: 'pA' } });
+  assert.equal(done.step.kind, 'done');
+  assert.doesNotMatch(JSON.stringify(done.step.account), /page-b-token/);
+
+  // LinkedIn: the same new value as both access and refresh token is refused.
+  reset();
+  route(/GET https:\/\/api\.linkedin\.com\/v2\/(userinfo|me)/, () => json({ sub: 's', name: 'n', vanityName: 'v' }));
+  route(/POST https:\/\/www\.linkedin\.com\/oauth\/v2\/accessToken/, () => json({ access_token: 'rotated-0123456789abc', refresh_token: 'rotated-0123456789abc', expires_in: 3600 }));
+  await rejects(engine().refreshToken({ channel: { ...li, tokens: { accessToken: 'old', refreshToken: 'rt-0123456789abc' } } }), 'platform');
+
+  // A channel token too long to keep in the list: the call returns no platform URL.
+  reset();
+  const long = 'L'.repeat(8200);
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/870/, () => json({ id: '870', url: `https://social.example.org/@t/870?k=${long}`, content: 'x', created_at: '2026-11-30T10:00:00Z', account: { id: '1099' } }));
+  assert.deepEqual(await engine().checkStatus({ channel: { ...masto, tokens: { ...masto.tokens, accessToken: long } }, externalId: '870' }), { status: 'live' });
+
+  // A large media file whose path contains "session" is not read as a token answer: the post is published.
+  reset();
+  route(/GET https:\/\/cdn\.example\.com\/session\/photo\.jpg/, () => new Response(JSON.stringify({ pad: 'x'.repeat(70_000) }), { headers: { 'content-type': 'application/json' } }));
+  route(/POST https:\/\/social\.example\.org\/api\/v1\/media/, () => json({ id: 'm9' }));
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/media\/m9/, () => json({ id: 'm9' }));
+  route(/POST https:\/\/social\.example\.org\/api\/v1\/statuses/, () => json({ id: '871' }));
+  const pub = await engine().publish({ channel: masto, post: { text: 'img', media: [{ url: 'https://cdn.example.com/session/photo.jpg', type: 'image' }] } });
+  assert.equal(pub.status, 'published', JSON.stringify(pub));
+});

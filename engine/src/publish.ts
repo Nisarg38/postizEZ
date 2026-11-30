@@ -205,8 +205,8 @@ export async function refreshToken(env: Env, channel: ChannelRef, keys?: Keys): 
   });
   if (!fresh || typeof fresh.accessToken !== 'string' || !fresh.accessToken) throw new EngineError('reconnect', `${a.platform} tokens cannot be refreshed; reconnect the channel`, 'auth');
   if (fresh.refreshToken !== undefined && fresh.refreshToken !== null && typeof fresh.refreshToken !== 'string') throw new EngineError('platform', `${a.platform} returned unexpected tokens; try again later or reconnect the channel`, 'unknown');
-  // The old refresh token handed back as the new access token is not a refresh.
-  if (fresh.accessToken === channel.tokens.refreshToken) throw new EngineError('platform', `${a.platform} returned unexpected tokens; try again later or reconnect the channel`, 'unknown');
+  // A refresh token handed back as the new access token (the old one, or the new one twice) is not a refresh.
+  if (fresh.accessToken === channel.tokens.refreshToken || fresh.accessToken === fresh.refreshToken) throw new EngineError('platform', `${a.platform} returned unexpected tokens; try again later or reconnect the channel`, 'unknown');
   return {
     ...channel.tokens,
     accessToken: fresh.accessToken,

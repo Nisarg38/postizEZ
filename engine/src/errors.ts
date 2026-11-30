@@ -143,6 +143,8 @@ export function clean<R>(r: R, secret: string, also: unknown[] = []): R {
   const all = [secret, ...also, ...secrets(), ...quieted()].filter((x): x is string => typeof x === 'string' && x.length > 0);
   if (isTainted()) {
     if (out.status === 'published') return { status: 'unclear', error: 'the platform handed out a credential the engine could not inspect; check the post by hand', reason: 'unknown' } as any;
+    // No address the platform sent back (a live post's URL, say) can be checked either.
+    delete out.url;
     if (out.step?.kind === 'done' || out.step?.kind === 'choose') throw new EngineError('platform', 'the platform handed out a credential the engine could not inspect; start the connect again', 'unknown');
   }
   // Addresses and profile fields the platform sent back: an optional one carrying a known credential is
