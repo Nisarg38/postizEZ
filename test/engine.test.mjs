@@ -1224,8 +1224,8 @@ test('a token carrying the engine\'s own app secret is refused, without a per-ca
 });
 
 test('Facebook by id: a video with an error is not live, whatever its flags', async () => {
-  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/7004\?/, () => json({ id: '7004', published: true, status: { video_status: 'error', publishing_phase: { status: 'complete' } } }));
-  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/7005\?/, () => json({ id: '7005', published: true, status: { processing_phase: { status: 'error' }, publishing_phase: { status: 'complete' } } }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/7004\?/, () => json({ id: '7004', created_time: '2026-11-30T10:00:00+0000', published: true, status: { video_status: 'error', publishing_phase: { status: 'complete' } } }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/7005\?/, () => json({ id: '7005', created_time: '2026-11-30T10:00:00+0000', published: true, status: { processing_phase: { status: 'error' }, publishing_phase: { status: 'complete' } } }));
   assert.equal((await engine().checkStatus({ channel: fb, externalId: '7004' })).status, 'unknown');
   assert.equal((await engine().checkStatus({ channel: fb, externalId: '7005' })).status, 'unknown');
 });
@@ -1535,4 +1535,14 @@ test('a problem body is never proof, whatever its media type; no id is unknown f
   route(/GET https:\/\/me\.example\.com\/\.well-known\/did\.json/, () => new Response(JSON.stringify({ id: 'did:web:me.example.com', service: [{ id: '#atproto_pds', type: 'AtprotoPersonalDataServer', serviceEndpoint: 'https://pds.example.net' }] }), { headers: { 'content-type': 'application/did+ld+json' } }));
   route(/GET https:\/\/pds\.example\.net\/xrpc\/com\.atproto\.repo\.getRecord/, () => json({ uri: 'at://did:web:me.example.com/app.bsky.feed.post/3k', value: { $type: 'app.bsky.feed.post', text: 'x', createdAt: new Date().toISOString() } }));
   assert.equal((await engine().checkStatus({ channel: web, externalId: 'at://did:web:me.example.com/app.bsky.feed.post/3k' })).status, 'live');
+});
+
+test('the post object and the not-found entry are checked for problem fields too', async () => {
+  route(/GET https:\/\/api\.x\.com\/2\/tweets\/150/, () => json({ data: { id: '150', text: 'x', status: 404, title: 'Not Found' } }));
+  assert.equal((await engine().checkStatus({ channel: xch, externalId: '150' })).status, 'unknown', 'X data shaped like a problem');
+  route(/GET https:\/\/api\.x\.com\/2\/tweets\/111/, () => json({ errors: [{ type: 'https://api.twitter.com/2/problems/resource-not-found', resource_type: 'tweet', resource_id: '111', parameter: 'id', value: '111', status: 403 }] }));
+  assert.equal((await engine().checkStatus({ channel: xch, externalId: '111' })).status, 'unknown', 'a not-found entry that says 403');
+  plc();
+  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.getRecord/, () => json({ uri: 'at://did:plc:me/app.bsky.feed.post/3kp', value: { $type: 'app.bsky.feed.post', text: 'x', createdAt: new Date().toISOString(), status: 404, title: 'Not Found' } }));
+  assert.equal((await engine().checkStatus({ channel: bsky, externalId: 'at://did:plc:me/app.bsky.feed.post/3kp' })).status, 'unknown', 'a Bluesky record shaped like a problem');
 });

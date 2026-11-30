@@ -197,14 +197,14 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string)
           // The body holds only the tweet (and its includes): no errors, problem title, detail or status beside it.
           if (r.status === 200 && r.json && r.hops === 0 && isObj(r.body) && isObj(r.body.data) && Object.keys(r.body).every((k) => k === 'data' || k === 'includes')) {
             // The tweet itself: its id and its text.
-            if (r.body.data.id !== id || typeof r.body.data.text !== 'string') throw new Unknown(200);
+            if (r.body.data.id !== id || typeof r.body.data.text !== 'string' || problemLike(r.body.data)) throw new Unknown(200);
             return live(`https://x.com/i/status/${id}`);
           }
           // Documented: 200, no data, and exactly one resource-not-found error for this tweet id.
           // Other errors (not authorized, suspended) do not prove the post is gone.
           if (r.status !== 200 || !r.json || r.hops !== 0 || !isObj(r.body)) throw new Unknown(r.status);
           const errs = list(r.body.errors);
-          const gone = errs.length === 1 && isObj(errs[0]) && ['https://api.twitter.com/2/problems/resource-not-found', 'https://api.x.com/2/problems/resource-not-found'].includes(errs[0].type) && errs[0].resource_type === 'tweet' && errs[0].resource_id === id && errs[0].parameter === 'id' && errs[0].value === id;
+          const gone = errs.length === 1 && isObj(errs[0]) && ['https://api.twitter.com/2/problems/resource-not-found', 'https://api.x.com/2/problems/resource-not-found'].includes(errs[0].type) && errs[0].resource_type === 'tweet' && errs[0].resource_id === id && errs[0].parameter === 'id' && errs[0].value === id && !('status' in errs[0]);
           // Nothing else in the answer: no data, no top-level error, title or detail that could contradict it.
           if (gone && Object.keys(r.body).length === 1) return { status: 'missing' };
           throw new Unknown(200);
@@ -227,7 +227,7 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string)
           // unclear write went (an account can move between the publish and the check), so: live or unknown.
           const rec = ok(r);
           // A feed post: the record asked for, with the post's type, text and time.
-          if (rec.uri !== id || !isObj(rec.value) || rec.value.$type !== 'app.bsky.feed.post' || typeof rec.value.text !== 'string' || !isStr(rec.value.createdAt)) throw new Unknown(r.status);
+          if (rec.uri !== id || !isObj(rec.value) || rec.value.$type !== 'app.bsky.feed.post' || problemLike(rec.value) || typeof rec.value.text !== 'string' || !isStr(rec.value.createdAt)) throw new Unknown(r.status);
           return live(`https://bsky.app/profile/${a.internalId}/post/${m[2]}`);
         }
         // Meta and LinkedIn: their not-found errors also cover posts the token cannot read
