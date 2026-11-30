@@ -774,7 +774,7 @@ test('lookups: ambiguous HTTP and provider errors are unknown, never missing', a
   await unknown({ channel: bsky, externalId: 'at://did:plc:me/app.bsky.feed.post/a404' }, 'RecordNotFound with a 404');
   await unknown({ channel: bsky, externalId: 'at://did:plc:me/app.bsky.feed.post/ahtml' }, 'RecordNotFound not as JSON');
   // X: only its documented resource-not-found for this tweet id is missing.
-  route(/GET https:\/\/api\.(twitter|x)\.com\/2\/tweets\/111/, () => json({ errors: [{ type: 'https://api.twitter.com/2/problems/resource-not-found', resource_type: 'tweet', resource_id: '111', parameter: 'id', title: 'Not Found Error' }] }));
+  route(/GET https:\/\/api\.(twitter|x)\.com\/2\/tweets\/111/, () => json({ errors: [{ type: 'https://api.twitter.com/2/problems/resource-not-found', resource_type: 'tweet', resource_id: '111', parameter: 'id', value: '111', title: 'Not Found Error' }] }));
   route(/GET https:\/\/api\.(twitter|x)\.com\/2\/tweets\/112/, () => json({ errors: [{ type: 'https://api.twitter.com/2/problems/not-authorized-for-resource', resource_type: 'tweet', resource_id: '112' }] }));
   route(/GET https:\/\/api\.(twitter|x)\.com\/2\/tweets\/113/, () => json({ title: 'Not Found' }, 404));
   route(/GET https:\/\/api\.(twitter|x)\.com\/2\/tweets\/114/, () => json({ data: { id: '114', text: 'hi' } }));
@@ -1068,7 +1068,7 @@ const signedWith = (r, consumerSecret, tokenSecret) => {
 };
 
 test('X lookups: absence needs a direct 200 JSON answer; requests are signed with the call\'s app', async () => {
-  const gone = { errors: [{ type: 'https://api.twitter.com/2/problems/resource-not-found', resource_type: 'tweet', resource_id: '111', parameter: 'id' }] };
+  const gone = { errors: [{ type: 'https://api.twitter.com/2/problems/resource-not-found', resource_type: 'tweet', resource_id: '111', parameter: 'id', value: '111' }] };
   route(/GET https:\/\/api\.x\.com\/2\/tweets\/111/, () => new Response(JSON.stringify(gone), { status: 302, headers: { 'content-type': 'application/json', location: 'https://api.x.com/2/tweets/112' } }));
   assert.equal((await engine().checkStatus({ channel: xch, externalId: '111' })).status, 'unknown', 'a redirect');
   route(/GET https:\/\/api\.x\.com\/2\/tweets\/111/, () => new Response(JSON.stringify(gone), { status: 200, headers: { 'content-type': 'text/plain; note=application/json' } }));
@@ -1110,10 +1110,9 @@ test('per-call app: null is not "none", and secrets that could change a URL are 
 test('per-call app: diagnostics lose the secret (also encoded, also past 2000 characters); ids and status do not', async () => {
   // An id that happens to equal the secret is returned as it is.
   route(/POST https:\/\/api\.(twitter|x)\.com\/2\/tweets/, () => json({ data: { id: APP_A.clientSecret, text: 'x' } }));
+  // A post id carrying the secret: it may be live, but the id is not returned, so the post is checked by hand.
   const pub = await engine().publish({ channel: xch, post: { text: 'hi' }, app: APP_A });
-  assert.equal(pub.status, 'published');
-  assert.equal(pub.externalId, APP_A.clientSecret);
-  assert.equal(pub.url, undefined, 'a returned address carrying the secret is left out');
+  assert.deepEqual(pub, { status: 'unclear', error: 'the platform answered with an unexpected post id; check the post by hand' });
 
   const LI = { clientId: 'liClient01', clientSecret: 'liSecret==value12' };
   const e = engine();
@@ -1245,7 +1244,7 @@ test('tokens carrying a secret encoded are refused too, also the engine secret w
 // ── Regressions from the sixth review ────────────────────────────────────────
 
 test('X by id: missing only for the bare not-found envelope (either problem URI)', async () => {
-  const err = (type = 'https://api.twitter.com/2/problems/resource-not-found') => ({ type, resource_type: 'tweet', resource_id: '111', parameter: 'id' });
+  const err = (type = 'https://api.twitter.com/2/problems/resource-not-found') => ({ type, resource_type: 'tweet', resource_id: '111', parameter: 'id', value: '111' });
   const answer = (body) => route(/GET https:\/\/api\.x\.com\/2\/tweets\/111/, () => json(body));
   answer({ errors: [err()], error: 'Unauthorized' });
   assert.equal((await engine().checkStatus({ channel: xch, externalId: '111' })).status, 'unknown', 'a contradicting top-level error');
@@ -1388,4 +1387,46 @@ test('a refresh that fails after the exchange does not quote the new token', asy
     assert.ok(!err.message.includes('li-fresh'), err.message);
     return true;
   });
+});
+
+test('by id: X answers must not contradict themselves; LinkedIn must be published', async () => {
+  route(/GET https:\/\/api\.x\.com\/2\/tweets\/130/, () => new Response(JSON.stringify({ data: { id: '130', text: 'x' }, title: 'Forbidden', status: 403 }), { headers: { 'content-type': 'application/problem+json' } }));
+  assert.equal((await engine().checkStatus({ channel: xch, externalId: '130' })).status, 'unknown', 'data with a problem beside it');
+  route(/GET https:\/\/api\.x\.com\/2\/tweets\/111/, () => json({ errors: [{ type: 'https://api.twitter.com/2/problems/resource-not-found', resource_type: 'tweet', resource_id: '111', parameter: 'id', value: '222' }] }));
+  assert.equal((await engine().checkStatus({ channel: xch, externalId: '111' })).status, 'unknown', 'not found for another value');
+  route(/GET https:\/\/api\.linkedin\.com\/rest\/posts\/urn%3Ali%3Ashare%3A1/, () => json({ id: 'urn:li:share:1', lifecycleState: 'DRAFT' }));
+  route(/GET https:\/\/api\.linkedin\.com\/rest\/posts\/urn%3Ali%3Ashare%3A2/, () => json({ id: 'urn:li:share:2', lifecycleState: 'PUBLISHED' }));
+  assert.equal((await engine().checkStatus({ channel: li, externalId: 'urn:li:share:1' })).status, 'unknown', 'a draft');
+  assert.deepEqual(await engine().checkStatus({ channel: li, externalId: 'urn:li:share:2' }), { status: 'live', url: 'https://www.linkedin.com/feed/update/urn:li:share:2' });
+});
+
+test('connect: tokens obtained during the connect never show up outside tokens', async () => {
+  // Meta: a page picture that carries the long-lived user token is left out of the choice.
+  const e = engine();
+  const start = await e.connectStart({ platform: 'facebook', redirectUri: redirect('facebook') });
+  const q = query(start.step.url);
+  metaLogin(q.scope);
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/oauth\/access_token\?grant_type=fb_exchange_token/, () => json({ access_token: 'long-user-token-0123456789' }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/me\/accounts/, () => json({ data: [{ id: 'p1', name: 'Page One', access_token: 'pt', picture: { data: { url: 'https://fb.example.com/p.jpg?t=long-user-token-0123456789' } } }] }));
+  const choose = await e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: start.context, answer: { code: 'c', state: q.state } });
+  assert.equal(choose.step.kind, 'choose');
+  assert.doesNotMatch(JSON.stringify(choose.step), /long-user-token/);
+
+  // Mastodon: an avatar carrying the new access token is left out; a login address carrying the new client secret is refused.
+  reset();
+  const m = engine();
+  const ms = await m.connectStart({ platform: 'mastodon', redirectUri: redirect('mastodon') });
+  route(/POST https:\/\/social\.example\.org\/api\/v1\/apps/, () => json({ client_id: 'masto-client', client_secret: 'mastoClientSecretValue0123456789abcdef' }));
+  const redir = await m.connectStep({ platform: 'mastodon', redirectUri: redirect('mastodon'), context: ms.context, answer: { instance: 'social.example.org' } });
+  route(/POST https:\/\/social\.example\.org\/oauth\/token/, () => json({ access_token: 'fresh-token-0123456789', token_type: 'Bearer', scope: 'read write', created_at: 1 }));
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/verify_credentials/, () => json({ id: '1099', username: 'tester', display_name: 'Tester', avatar: 'https://social.example.org/a.png?t=fresh-token-0123456789' }));
+  const done = await m.connectStep({ platform: 'mastodon', redirectUri: redirect('mastodon'), context: redir.context, answer: { code: 'c', state: query(redir.step.url).state } });
+  assert.equal(done.step.tokens.accessToken, 'fresh-token-0123456789');
+  assert.equal(done.step.account.picture, undefined);
+  reset();
+  const ms2 = await m.connectStart({ platform: 'mastodon', redirectUri: redirect('mastodon') });
+  route(/POST https:\/\/social\.example\.org\/api\/v1\/apps/, () => json({ client_id: 'mastoClientSecretValue0123456789abcdef', client_secret: 'mastoClientSecretValue0123456789abcdef' }));
+  const bad = await m.connectStep({ platform: 'mastodon', redirectUri: redirect('mastodon'), context: ms2.context, answer: { instance: 'social.example.org' } });
+  assert.equal(bad.step.kind, 'form');
+  assert.doesNotMatch(JSON.stringify(bad), /mastoClientSecretValue/);
 });

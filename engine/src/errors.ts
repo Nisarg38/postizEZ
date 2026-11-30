@@ -80,7 +80,11 @@ export function clean<R>(r: R, secret: string, also: unknown[] = []): R {
   for (const k of ['error', 'warning']) if (typeof out[k] === 'string') out[k] = scrub(out[k]);
   // Addresses and profile fields the platform sent back: an optional one carrying a known credential is
   // left out; a required one (a login address, a name or id) makes the call fail.
-  const has = (v: unknown) => typeof v === 'string' && all.some((c) => carries(v, c));
+  // The tokens this result hands over count too: they belong in `tokens`, nowhere else.
+  const handed = tokens ? [tokens.accessToken, tokens.refreshToken, tokens.extra?.appPassword].filter((t): t is string => typeof t === 'string').flatMap((t) => [t, ...t.split(/:|___/)]).filter((t) => t.length >= 12) : [];
+  const has = (v: unknown) => typeof v === 'string' && [...all, ...handed].some((c) => carries(v, c));
+  // A published post whose id carries a credential: it may be live, but its id cannot be returned.
+  if (out.status === 'published' && has(out.externalId)) return { status: 'unclear', error: 'the platform answered with an unexpected post id; check the post by hand' } as any;
   const refuse = () => new EngineError('platform', 'the platform returned an unexpected value');
   if (has(out.url)) delete out.url;
   if (out.step && typeof out.step === 'object') {

@@ -183,7 +183,8 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string)
           if (!/^\d{1,25}$/.test(id)) return { status: 'unknown', error: 'externalId is not an X post id' };
           const r = await xGet(env, token, `tweets/${id}`);
           // Live: a direct JSON 200 with the tweet and nothing contradicting it (no errors alongside).
-          if (r.status === 200 && r.json && r.hops === 0 && isObj(r.body) && isObj(r.body.data) && !('errors' in r.body) && !('error' in r.body)) {
+          // The body holds only the tweet (and its includes): no errors, problem title, detail or status beside it.
+          if (r.status === 200 && r.json && r.hops === 0 && isObj(r.body) && isObj(r.body.data) && Object.keys(r.body).every((k) => k === 'data' || k === 'includes')) {
             if (r.body.data.id !== id) throw new Unknown(200);
             return live(`https://x.com/i/status/${id}`);
           }
@@ -191,7 +192,7 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string)
           // Other errors (not authorized, suspended) do not prove the post is gone.
           if (r.status !== 200 || !r.json || r.hops !== 0 || !isObj(r.body)) throw new Unknown(r.status);
           const errs = list(r.body.errors);
-          const gone = errs.length === 1 && isObj(errs[0]) && ['https://api.twitter.com/2/problems/resource-not-found', 'https://api.x.com/2/problems/resource-not-found'].includes(errs[0].type) && errs[0].resource_type === 'tweet' && errs[0].resource_id === id;
+          const gone = errs.length === 1 && isObj(errs[0]) && ['https://api.twitter.com/2/problems/resource-not-found', 'https://api.x.com/2/problems/resource-not-found'].includes(errs[0].type) && errs[0].resource_type === 'tweet' && errs[0].resource_id === id && errs[0].parameter === 'id' && errs[0].value === id;
           // Nothing else in the answer: no data, no top-level error, title or detail that could contradict it.
           if (gone && Object.keys(r.body).length === 1) return { status: 'missing' };
           throw new Unknown(200);
@@ -241,6 +242,8 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string)
             authorization: `Bearer ${token}`, 'LinkedIn-Version': LINKEDIN_VERSION, 'X-Restli-Protocol-Version': '2.0.0',
           }, false));
           if (r.id !== id) throw new Unknown(200);
+          // Live means published, not a draft or a post still being processed.
+          if (r.lifecycleState !== 'PUBLISHED') return { status: 'unknown', error: 'linkedin has this post, but it is not published' };
           return live(`https://www.linkedin.com/feed/update/${id}`);
         }
       }

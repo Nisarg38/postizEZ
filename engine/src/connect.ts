@@ -155,7 +155,9 @@ async function stepWith(env: Env, platform: Platform, redirectUri: string, base:
         process.env.FRONTEND_URL = base; // again (for the shared environment): another connect may have set it while this one awaited
         return { client, auth: await (p as any).generateAuthUrl(undefined, client) };
       }).catch(() => null);
-      if (!started) return next(env, platform, redirectUri, instanceForm(`Could not register with ${host}. Check the address.`), ctx);
+      // A login address carrying the newly registered secret is never handed to the browser.
+      const leaks = !!started && started.client.client_secret.length >= 8 && [started.client.client_secret, encodeURIComponent(started.client.client_secret)].some((f) => String(started.auth?.url).includes(f));
+      if (!started || leaks) return next(env, platform, redirectUri, instanceForm(`Could not register with ${host}. Check the address.`), ctx);
       return next(env, platform, redirectUri, { kind: 'redirect', url: started.auth.url }, { phase: 'oauth', state: started.auth.state, codeVerifier: started.auth.codeVerifier, client: started.client });
     }
 
@@ -176,7 +178,7 @@ async function stepWith(env: Env, platform: Platform, redirectUri: string, base:
         });
         if (!pages.length) throw new EngineError('platform', platform === 'instagram' ? 'No Instagram professional account is linked to a Facebook Page you manage.' : 'No Facebook Page found for this login.');
         let options: PageOption[] = pages.slice(0, MAX_PAGES).map((pg) =>
-          clean({ id: String(pg.id), pageId: pg.pageId ? String(pg.pageId) : undefined, label: String(pg.name || pg.username || pg.id).slice(0, 100), picture: typeof pg.picture?.data?.url === 'string' && pg.picture.data.url.length <= 1000 ? pg.picture.data.url : undefined })
+          clean({ id: String(pg.id), pageId: pg.pageId ? String(pg.pageId) : undefined, label: String(pg.name || pg.username || pg.id).slice(0, 100), picture: typeof pg.picture?.data?.url === 'string' && pg.picture.data.url.length <= 1000 && !pg.picture.data.url.includes(auth.accessToken) && !String(auth.accessToken).split('___').some((t: string) => t.length >= 12 && pg.picture.data.url.includes(t)) ? pg.picture.data.url : undefined })
         );
         // Keep the sealed context small: drop pictures, then options, until it fits.
         const bytes = (o: unknown) => new TextEncoder().encode(JSON.stringify(o)).length;
