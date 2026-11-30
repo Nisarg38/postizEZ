@@ -70,7 +70,7 @@ export type PublishResult =
 
 /**
  * `live`: the platform returned the post by its id (and, for Facebook, it is published).
- * `missing`: only X by id, from its documented not-found answer; the caller may post again.
+ * `missing`: only X by id, from its documented not-found answer: the post may be resent (have a person confirm first).
  * `unknown`: anything else, including every lookup without an id.
  * (changed) `live` no longer has `externalId`: it was for a post found by its text, which the
  * engine no longer does.

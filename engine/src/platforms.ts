@@ -6,7 +6,7 @@ import { MastodonCustomProvider } from '@gitroom/nestjs-libraries/integrations/s
 import { LinkedinProvider } from '@gitroom/nestjs-libraries/integrations/social/linkedin.provider';
 import { configured, provider, registerAppKeys, registerProviders, type SocialProvider } from '../../src/platforms';
 import type { PublishAccount } from '../../src/platforms/publish';
-import { EngineError } from './errors';
+import { EngineError, remember } from './errors';
 import type { ChannelRef, Platform } from './types';
 
 registerProviders({
@@ -217,6 +217,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     if (s && publishing) s.doubtfulWrites++;
     throw err;
   }
+  await rememberIssued(u, res);
   if (s && publishing) {
     if (res.status >= 500 || res.status === 408 || (res.status >= 300 && res.status < 400)) {
       s.doubtfulWrites++;
@@ -232,6 +233,16 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   }
   return res;
 };
+
+/**
+ * Logins, session refreshes and token exchanges hand out new credentials mid-call (Postiz signs in to
+ * Bluesky on every post): they are remembered so that no message or field the call returns carries them.
+ */
+async function rememberIssued(u: URL, res: Response) {
+  if (!/token|session|oauth/i.test(u.pathname) || !/json/i.test(res.headers.get('content-type') || '')) return;
+  const body: any = await res.clone().json().catch(() => null);
+  if (body && typeof body === 'object') remember([body.access_token, body.refresh_token, body.id_token, body.accessJwt, body.refreshJwt]);
+}
 
 /**
  * Redirects, for every request the engine makes:

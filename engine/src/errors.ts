@@ -5,8 +5,20 @@ import type { EngineErrorCode } from './types';
 
 /** The current call's channel credentials (tokens, app password), cut out of every message the call builds. */
 const quiet = new AsyncLocalStorage<string[]>();
-export const withQuiet = <T>(values: unknown[], fn: () => Promise<T>): Promise<T> =>
-  quiet.run([...(quiet.getStore() || []), ...values.filter((v): v is string => typeof v === 'string' && v.length >= 12)], fn);
+const keepable = (values: unknown[]) => values.filter((v): v is string => typeof v === 'string' && v.length >= 12);
+/** One list per call: a nested scope adds to it, so values learned anywhere in the call are cut everywhere in it. */
+export const withQuiet = <T>(values: unknown[], fn: () => Promise<T>): Promise<T> => {
+  const store = quiet.getStore();
+  if (store) {
+    store.push(...keepable(values));
+    return fn();
+  }
+  return quiet.run(keepable(values), fn);
+};
+/** Credentials issued during the call (a fresh session or access token): cut out of everything the call returns. */
+export const remember = (values: unknown[]) => {
+  quiet.getStore()?.push(...keepable(values));
+};
 const quieted = () => quiet.getStore() || [];
 
 export class EngineError extends Error {
@@ -82,11 +94,23 @@ export function clean<R>(r: R, secret: string, also: unknown[] = []): R {
   // left out; a required one (a login address, a name or id) makes the call fail.
   // The tokens this result hands over count too: they belong in `tokens`, nowhere else.
   const handed = tokens ? [tokens.accessToken, tokens.refreshToken, tokens.extra?.appPassword].filter((t): t is string => typeof t === 'string').flatMap((t) => [t, ...t.split(/:|___/)]).filter((t) => t.length >= 12) : [];
-  const has = (v: unknown) => typeof v === 'string' && [...all, ...handed].some((c) => carries(v, c));
+  // Checked as sent and percent-decoded (a credential can be encoded any way in a URL).
+  const decoded = (v: string) => {
+    const out = [v];
+    for (const x of [v, v.replace(/\+/g, ' ')]) {
+      try {
+        out.push(decodeURIComponent(x));
+      } catch {
+        // not valid percent-encoding: as sent only
+      }
+    }
+    return out;
+  };
+  const has = (v: unknown) => typeof v === 'string' && decoded(v).some((x) => [...all, ...handed].some((c) => carries(x, c)));
   // A published post whose id carries a credential: it may be live, but its id cannot be returned.
   if (out.status === 'published' && has(out.externalId)) return { status: 'unclear', error: 'the platform answered with an unexpected post id; check the post by hand' } as any;
   const refuse = () => new EngineError('platform', 'the platform returned an unexpected value');
-  if (has(out.url)) delete out.url;
+  if (out.url !== undefined && (typeof out.url !== 'string' || has(out.url))) delete out.url;
   if (out.step && typeof out.step === 'object') {
     const step = { ...out.step };
     if (typeof step.error === 'string') step.error = scrub(step.error);

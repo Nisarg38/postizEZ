@@ -78,8 +78,8 @@ async function get(url: string, headers: Record<string, string> = {}, follow = t
 }
 
 /** A 200 with a JSON object that is not an error envelope, or unknown. */
-/** A body shaped like a problem document (RFC 9457: a numeric status, a title or detail), whatever its media type. */
-const problemLike = (b: Record<string, any>) => typeof b.status === 'number' || typeof b.title === 'string' || typeof b.detail === 'string';
+/** A body shaped like a problem document (RFC 9457: a numeric status, a title or detail) or carrying an error, whatever its media type. */
+const problemLike = (b: Record<string, any>) => typeof b.status === 'number' || typeof b.title === 'string' || typeof b.detail === 'string' || 'error' in b || 'errors' in b;
 
 const ok = (a: Answer): Record<string, any> => {
   if (a.status !== 200 || !a.json || !isObj(a.body) || 'error' in a.body || 'errors' in a.body || problemLike(a.body)) throw new Unknown(a.status);

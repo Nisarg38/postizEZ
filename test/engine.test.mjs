@@ -1546,3 +1546,24 @@ test('the post object and the not-found entry are checked for problem fields too
   route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.getRecord/, () => json({ uri: 'at://did:plc:me/app.bsky.feed.post/3kp', value: { $type: 'app.bsky.feed.post', text: 'x', createdAt: new Date().toISOString(), status: 404, title: 'Not Found' } }));
   assert.equal((await engine().checkStatus({ channel: bsky, externalId: 'at://did:plc:me/app.bsky.feed.post/3kp' })).status, 'unknown', 'a Bluesky record shaped like a problem');
 });
+
+test('credentials issued mid-call (a fresh Bluesky session) are cut out of what the call returns', async () => {
+  const JWT = 'fresh-session-jwt-0123456789abcdef';
+  route(/POST https:\/\/bsky\.social\/xrpc\/com\.atproto\.server\.createSession/, () => json({ accessJwt: JWT, refreshJwt: 'refresh-jwt-0123456789abcdef', handle: 'me.bsky.social', did: 'did:plc:me', active: true }));
+  route(/POST https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.createRecord/, () => json({ error: `InvalidRequest for ${JWT}`, message: `bad session ${JWT}` }, 400));
+  const r = await engine().publish({ channel: bsky, post: { text: 'Hello sky' } });
+  assert.notEqual(r.status, 'published');
+  assert.doesNotMatch(JSON.stringify(r), /fresh-session-jwt/);
+});
+
+test('a returned URL carrying a credential in any percent-encoding is left out; nested errors are never proof', async () => {
+  const tok = 'masto_access_token_0123';
+  const ch = { ...masto, tokens: { ...masto.tokens, accessToken: tok } };
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/840/, () => json({ id: '840', url: `https://social.example.org/@t/840?k=${tok.replace(/_/g, '%5f')}`, content: 'x', created_at: '2026-11-30T10:00:00Z', account: { id: '1099' } }));
+  assert.deepEqual(await engine().checkStatus({ channel: ch, externalId: '840' }), { status: 'live' });
+  route(/GET https:\/\/api\.x\.com\/2\/tweets\/160/, () => json({ data: { id: '160', text: 'x', errors: [{ title: 'gone' }] } }));
+  assert.equal((await engine().checkStatus({ channel: xch, externalId: '160' })).status, 'unknown');
+  plc();
+  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.getRecord/, () => json({ uri: 'at://did:plc:me/app.bsky.feed.post/3kn', value: { $type: 'app.bsky.feed.post', text: 'x', createdAt: new Date().toISOString(), error: 'RecordNotFound' } }));
+  assert.equal((await engine().checkStatus({ channel: bsky, externalId: 'at://did:plc:me/app.bsky.feed.post/3kn' })).status, 'unknown');
+});
