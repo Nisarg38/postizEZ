@@ -14,7 +14,6 @@
 // the platform's own text.
 import { getPdsEndpoint, isValidDidDoc } from '@atproto/common-web';
 import { TwitterApi } from 'twitter-api-v2';
-import { isFacebookReel } from '../../src/platforms/meta-extras';
 import { provider, withDefaults } from '../../src/platforms';
 import { detailsOf } from '../../src/platforms/publish';
 import { scoped } from './appkeys';
@@ -288,22 +287,6 @@ const graphToken = (ch: ChannelRef) => (ch.platform === 'instagram' ? ch.tokens.
 
 type Item = { text: string; id: string; url?: string; inWindow: boolean };
 
-/**
- * Is this kind of post in the list the engine searches, so that a match there
- * is this post (and not, say, a feed post with a Story's caption)? Facebook
- * Page posts (/posts holds no stories, and Reels and videos are not known to be
- * in it), Instagram feed posts and Reels (/media holds no stories), X posts
- * that are not articles. Without `post` the kind is unknown: X, Facebook and
- * Instagram then answer `unknown` by text.
- */
-const safePath = (u: string) => {
-  try {
-    return new URL(u).pathname;
-  } catch {
-    return '';
-  }
-};
-
 /** The text as Postiz renders it for this platform before sending (HTML to plain or styled text). */
 function rendered(platform: string, text: string, post?: EnginePost): string {
   try {
@@ -317,33 +300,23 @@ function rendered(platform: string, text: string, post?: EnginePost): string {
 /** Looser form, for "near" matches: compatibility forms (Unicode bold and the like), case and anything but letters and digits removed. */
 const fold = (s: string) => s.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
 
-/** A file's kind, by declared type and URL together; null when they disagree or neither says. */
-function mediaKind(m: any): 'image' | 'video' | null {
-  if (!m || typeof m.url !== 'string') return null;
-  const video = /\.(mp4|mov|m4v|webm|avi|mkv)/i.test(m.url);
-  const image = /\.(jpe?g|png|gif|webp)$/i.test(safePath(m.url)) && !video;
-  if (m.type === 'image' && image) return 'image';
-  if (m.type === 'video' && video) return 'video';
-  return null;
-}
-
-/** The media a candidate must carry to be this post (checked per platform against what the list reports). */
-const mediaOf = (post?: EnginePost) => (Array.isArray(post?.media) ? post!.media : []);
-
-function listCovers(platform: string, post: EnginePost | undefined): boolean {
+/**
+ * A text search can confirm only a standalone text post: no media, no link
+ * card, no thread or reply, and (on X, Facebook, Instagram) a `post` that says
+ * so. Candidates are held to the same: a same-caption photo, video, reply or
+ * quote is never taken for it. Everything else by text is unknown.
+ */
+function textOnly(platform: string, post: EnginePost | undefined): boolean {
+  if (post !== undefined && (!post || typeof post !== 'object')) return false;
+  const media = Array.isArray(post?.media) ? post!.media : [];
+  if (post?.media !== undefined && !Array.isArray(post.media)) return false;
+  if (media.length) return false;
   if (platform === 'mastodon' || platform === 'bluesky') return true;
-  if (!post || typeof post !== 'object') return false;
+  if (!post) return false;
   const settings = withDefaults(platform, isObj(post.settings) ? post.settings : {}) || {};
-  const media = Array.isArray(post.media) ? post.media : [];
   if (platform === 'x') return settings.post_type !== 'article';
-  if (platform === 'instagram') return settings.post_type !== 'story' && media.length > 0 && media.every((m) => mediaKind(m) !== null) && (media.length > 1 || mediaKind(media[0]) !== null);
-  if (platform === 'facebook') {
-    // Postiz picks /videos when ".mp4" appears anywhere in the first file's URL, whatever its declared type:
-    // every file must be an image by declared type and by its path, with no video extension anywhere in the URL.
-    const image = (m: any) => !!m && m.type === 'image' && typeof m.url === 'string' && /\.(jpe?g|png|gif|webp)$/i.test(safePath(m.url)) && !/\.(mp4|mov|m4v|webm|avi|mkv)/i.test(m.url);
-    return settings.post_type !== 'story' && !settings.url && !isFacebookReel('facebook', { media: media as any, settings }) && media.every(image);
-  }
-  return false;
+  if (platform === 'facebook') return settings.post_type !== 'story' && !settings.url;
+  return false; // Instagram posts always carry media
 }
 
 export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string, text?: string, since?: number, post?: EnginePost): Promise<StatusResult> {
@@ -365,8 +338,9 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
           // Other errors (not authorized, suspended) do not prove the post is gone.
           if (r.status !== 200 || !r.json || r.hops !== 0 || !isObj(r.body)) throw new Unknown(r.status);
           const errs = list(r.body.errors);
-          const gone = errs.length === 1 && isObj(errs[0]) && errs[0].type === 'https://api.twitter.com/2/problems/resource-not-found' && errs[0].resource_type === 'tweet' && errs[0].resource_id === id;
-          if (gone && !('data' in r.body)) return { status: 'missing' };
+          const gone = errs.length === 1 && isObj(errs[0]) && ['https://api.twitter.com/2/problems/resource-not-found', 'https://api.x.com/2/problems/resource-not-found'].includes(errs[0].type) && errs[0].resource_type === 'tweet' && errs[0].resource_id === id;
+          // Nothing else in the answer: no data, no top-level error, title or detail that could contradict it.
+          if (gone && Object.keys(r.body).length === 1) return { status: 'missing' };
           throw new Unknown(200);
         }
         case 'mastodon': {
@@ -419,7 +393,7 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
     }
     if ((text === undefined || text === null) && post && typeof post === 'object' && typeof post.text === 'string') text = post.text;
     if (typeof text !== 'string' || !text.trim()) return { status: 'unknown', error: 'pass externalId, or text (and since) to look for the post' };
-    const coverable = listCovers(a.platform, post);
+    const coverable = textOnly(a.platform, post);
     // What was sent is Postiz's rendering of the text (e.g. <strong> as Unicode bold); match on both.
     const wants = [...new Set([norm(text), norm(rendered(a.platform, text, post))].filter(Boolean))];
     const loose = [...new Set(wants.map(fold).filter(Boolean))];
@@ -437,7 +411,7 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
      * search never proves a post absent.
      */
     const decide = (items: Item[], covered: boolean): StatusResult => {
-      if (!coverable) return { status: 'unknown', error: `pass post: this kind of ${a.platform} post may not be in the list the engine searches; or check by externalId` };
+      if (!coverable) return { status: 'unknown', error: `by text the engine can confirm only a standalone text post${a.platform === 'mastodon' || a.platform === 'bluesky' ? '' : ' (pass post)'}; check by externalId` };
       const inWindow = items.filter((i) => i.inWindow);
       const exact = inWindow.filter((i) => wants.includes(norm(i.text)));
       const near = inWindow.filter((i) => {
@@ -466,7 +440,9 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
         const statuses = list(proof(r));
         if (statuses.some((s) => !isObj(s) || !isStr(s.id) || !isTime(s.created_at) || typeof s.content !== 'string')) throw new Unknown(200);
         const more = statuses.length >= 40 || hasNextLink(r.headers.get('link') || '');
-        return byTime(statuses.map((s) => ({ text: s.content, at: s.created_at, id: s.id, url: isStr(s.url) ? s.url : undefined })), more);
+        // A candidate is a standalone text status: not a reply, no media, no poll, no boost.
+        const plain = (st: any) => (st.in_reply_to_id === null || st.in_reply_to_id === undefined) && Array.isArray(st.media_attachments) && st.media_attachments.length === 0 && !st.poll && !st.reblog;
+        return byTime(statuses.map((st) => ({ text: plain(st) ? st.content : '', at: st.created_at, id: st.id, url: isStr(st.url) ? st.url : undefined })), more);
       }
       case 'bluesky': {
         // The account's own repository: only its own posts, and no AppView lag. It is ordered by
@@ -492,7 +468,9 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
             if (prev !== undefined && !(rkey < prev)) throw new Unknown(200); // not in the documented order
             prev = rkey;
             // In the window by createdAt, which the engine set when it published (keys only bound the scan).
-            items.push({ text: rec.value.text, id: rec.uri, url: `https://bsky.app/profile/${did}/post/${rkey}`, inWindow: at(rec.value.createdAt) });
+            // A candidate is a standalone text post: no reply, no embed (images, video, link card, quote).
+            const plain = rec.value.reply === undefined && rec.value.embed === undefined;
+            items.push({ text: plain ? rec.value.text : '', id: rec.uri, url: `https://bsky.app/profile/${did}/post/${rkey}`, inWindow: at(rec.value.createdAt) });
           }
           // The whole repository, or past the window by key: no other match can follow.
           if (!r.cursor || (prev !== undefined && prev < floor)) return decide(items, true);
@@ -506,29 +484,16 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
         const data = list(r.data);
         if (data.some((p) => !isObj(p) || !isStr(p.id) || !isTime(p.created_time) || field(p.message) === null || (p.attachments !== undefined && !(isObj(p.attachments) && Array.isArray(p.attachments.data))))) throw new Unknown(200);
         // A candidate must look like the post asked about: photos for a photo post, no photos for a text post.
-        // A candidate must carry what the post did: nothing for a text post, one photo, or one album for several.
-        const n = mediaOf(post).length;
-        const want = n === 0 ? null : n === 1 ? 'photo' : 'album';
-        const fits = (p: any) => {
-          const att = p.attachments === undefined ? [] : p.attachments.data;
-          return want === null ? att.length === 0 : att.length === 1 && isObj(att[0]) && att[0].media_type === want;
-        };
+        // A candidate is a text post: no attachments at all.
+        const fits = (p: any) => p.attachments === undefined || p.attachments.data.length === 0;
         return byTime(data.map((p) => ({ text: fits(p) ? field(p.message)! : '', at: p.created_time, id: p.id, url: isStr(p.permalink_url) ? p.permalink_url : undefined })), !!r.paging?.next);
       }
-      case 'instagram': {
-        const r = proof(await get(`${GRAPH}/${encodeURIComponent(a.internalId)}/media?fields=id,caption,timestamp,permalink,media_type&limit=50&access_token=${encodeURIComponent(token)}`, {}, false));
-        if (!isObj(r) || !paging(r.paging)) throw new Unknown(200);
-        const data = list(r.data);
-        if (data.some((p) => !isObj(p) || !isStr(p.id) || !isTime(p.timestamp) || field(p.caption) === null)) throw new Unknown(200);
-        // A candidate must be the same kind of media: a carousel for several files, else an image or a video.
-        const files = mediaOf(post);
-        const want = files.length > 1 ? 'CAROUSEL_ALBUM' : mediaKind(files[0]) === 'video' ? 'VIDEO' : 'IMAGE';
-        return byTime(data.map((p) => ({ text: p.media_type === want ? field(p.caption)! : '', at: p.timestamp, id: p.id, url: isStr(p.permalink) ? p.permalink : undefined })), !!r.paging?.next);
-      }
+      case 'instagram':
+        return decide([], false); // every Instagram post carries media: never confirmed by text
       case 'x': {
         // X's raw answer (not twitter-api-v2's paginator, which turns a missing `data` into an empty list).
         const r = proof(await xGet(env, token, `users/${encodeURIComponent(a.internalId)}/tweets`, {
-          start_time: new Date(from).toISOString(), max_results: '50', exclude: 'replies,retweets', 'tweet.fields': 'created_at,attachments',
+          start_time: new Date(from).toISOString(), max_results: '50', exclude: 'replies,retweets', 'tweet.fields': 'created_at,attachments,referenced_tweets',
         }));
         if (!isObj(r) || !isObj(r.meta) || r.errors !== undefined || !Number.isInteger(r.meta.result_count)) throw new Unknown(200);
         if (r.meta.next_token !== undefined && !isStr(r.meta.next_token)) throw new Unknown(200);
@@ -537,14 +502,8 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
         const tweets = r.data === undefined ? [] : list(r.data);
         if (tweets.length !== r.meta.result_count || tweets.some((t) => !isObj(t) || !isStr(t.id) || typeof t.text !== 'string' || !isTime(t.created_at))) throw new Unknown(200);
         // start_time keeps X to the window, so it is covered only without a next page.
-        // A candidate must carry as many media files as the post, and no poll.
-        const files = mediaOf(post).length;
-        const fits = (t: any) => {
-          const at = t.attachments;
-          if (at !== undefined && !isObj(at)) return false;
-          const keys = at?.media_keys === undefined ? [] : at.media_keys;
-          return Array.isArray(keys) && keys.length === files && at?.poll_ids === undefined;
-        };
+        // A candidate is a standalone text tweet: no attachments (media, poll), no quote or reply.
+        const fits = (t: any) => t.attachments === undefined && t.referenced_tweets === undefined;
         return decide(tweets.map((t) => ({ text: fits(t) ? t.text : '', id: t.id, url: `https://x.com/i/status/${t.id}`, inWindow: true })), !r.meta.next_token);
       }
       default:

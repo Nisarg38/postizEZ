@@ -1,6 +1,13 @@
 // Errors the engine throws, the redaction applied to every message it returns,
 // and the one log line it writes per call.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { EngineErrorCode } from './types';
+
+/** The current call's channel credentials (tokens, app password), cut out of every message the call builds. */
+const quiet = new AsyncLocalStorage<string[]>();
+export const withQuiet = <T>(values: unknown[], fn: () => Promise<T>): Promise<T> =>
+  quiet.run([...(quiet.getStore() || []), ...values.filter((v): v is string => typeof v === 'string' && v.length >= 12)], fn);
+const quieted = () => quiet.getStore() || [];
 
 export class EngineError extends Error {
   constructor(public readonly code: EngineErrorCode, message: string) {
@@ -12,7 +19,7 @@ export class EngineError extends Error {
 /** Strips anything token-shaped from text that goes back to the caller. */
 export function redact(text: string): string {
   // The call's app secrets first, before anything is cut short.
-  return secrets().reduce((t, sec) => cut(t, sec), String(text))
+  return [...secrets(), ...quieted()].reduce((t, sec) => cut(t, sec), String(text))
     .replace(/(access_token|refresh_token|client_secret|oauth_token_secret|oauth_verifier|password|appPassword|code)=[^&\s"']+/gi, '$1=…')
     .replace(/(Bearer|OAuth)\s+[\w.~+/=-]{8,}/g, '$1 …')
     .replace(/"(access_?token|refresh_?token|accessJwt|refreshJwt|password|client_secret)"\s*:\s*"[^"]*"/gi, '"$1":"…"')
@@ -67,10 +74,11 @@ export function clean<R>(r: R, secret: string): R {
   // Tokens are checked against the call's app secret and the engine's own (whether or not the call passed an app).
   const tokens = o.step?.tokens ?? (typeof o.accessToken === 'string' ? o : o.tokens);
   if (tokens && [secret, ...secrets()].some((s) => !!s && carries(tokens, s))) throw new EngineError('platform', 'the platform returned an unexpected token');
-  if (!secret) return r;
   const out = { ...o };
-  for (const k of ['error', 'warning']) if (typeof out[k] === 'string') out[k] = cut(out[k], secret);
-  if (out.step && typeof out.step.error === 'string') out.step = { ...out.step, error: cut(out.step.error, secret) };
+  const all = [secret, ...secrets(), ...quieted()];
+  const scrub = (t: string) => all.reduce((x, sec) => cut(x, sec), t);
+  for (const k of ['error', 'warning']) if (typeof out[k] === 'string') out[k] = scrub(out[k]);
+  if (out.step && typeof out.step.error === 'string') out.step = { ...out.step, error: scrub(out.step.error) };
   return out;
 }
 

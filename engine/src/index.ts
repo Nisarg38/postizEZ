@@ -5,7 +5,7 @@
 // multi-step call needs is sealed and handed back to the caller.
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import { appScope, withEnv } from './appkeys';
-import { clean, cut, log } from './errors';
+import { clean, cut, log, redact, withQuiet } from './errors';
 import { EngineError } from './errors';
 import { requireSecret } from './seal';
 import { ENGINE_PLATFORMS, accountOf, platformOf, providerFor } from './platforms';
@@ -24,7 +24,19 @@ export type * from './types';
  * ids, URLs and sealed blobs are never rewritten. A token that contains the
  * secret is refused rather than returned.
  */
-async function call<R>(method: string, platform: unknown, fn: () => Promise<R>, outcome: (r: R) => string = () => 'ok', app?: unknown): Promise<R> {
+async function call<R>(method: string, platform: unknown, fn: () => Promise<R>, outcome: (r: R) => string = () => 'ok', app?: unknown, channel?: unknown): Promise<R> {
+  return withQuiet(channelValues(channel), () => run(method, platform, fn, outcome, app));
+}
+
+/** A channel's credentials, to cut out of the call's messages: its tokens (and their parts) and app password. */
+function channelValues(channel: unknown): unknown[] {
+  const t: any = channel && typeof channel === 'object' ? (channel as any).tokens : undefined;
+  if (!t || typeof t !== 'object') return [];
+  const access = typeof t.accessToken === 'string' ? t.accessToken : '';
+  return [access, ...access.split(/:|___/), t.refreshToken, t.extra?.appPassword].filter((v) => typeof v === 'string');
+}
+
+async function run<R>(method: string, platform: unknown, fn: () => Promise<R>, outcome: (r: R) => string, app?: unknown): Promise<R> {
   const p = typeof platform === 'string' && (ENGINE_PLATFORMS as string[]).includes(platform) ? platform : 'unknown';
   const secret = app && typeof app === 'object' && typeof (app as any).clientSecret === 'string' ? (app as any).clientSecret as string : '';
   try {
@@ -34,7 +46,7 @@ async function call<R>(method: string, platform: unknown, fn: () => Promise<R>, 
   } catch (err: any) {
     log(method, p, err instanceof EngineError ? `error:${err.code}` : 'error');
     if (err instanceof EngineError) {
-      err.message = cut(err.message, secret);
+      err.message = redact(cut(err.message, secret));
       throw err;
     }
     throw new EngineError('platform', cut(err?.message || String(err), secret));
@@ -74,22 +86,22 @@ export class Engine extends WorkerEntrypoint<Env> implements T.Engine {
         throw err;
       }
       return publish(this.env, r.channel, r.post, keys);
-    }, (v) => v.status, r?.app);
+    }, (v) => v.status, r?.app, r?.channel);
   }
 
   continuePublish(r: { channel: T.ChannelRef; pending: string; app?: T.AppCredentials }): Promise<T.PublishResult> {
-    return call('continuePublish', r?.channel?.platform, () => continuePublish(this.env, req(r).channel, r.pending, keysOf(r.channel?.platform, r.app)), (v) => v.status, r?.app);
+    return call('continuePublish', r?.channel?.platform, () => continuePublish(this.env, req(r).channel, r.pending, keysOf(r.channel?.platform, r.app)), (v) => v.status, r?.app, r?.channel);
   }
 
   checkStatus(r: { channel: T.ChannelRef; externalId?: string; text?: string; since?: number; post?: T.EnginePost; app?: T.AppCredentials }): Promise<T.StatusResult> {
     return call('checkStatus', r?.channel?.platform, async () => {
       const keys = keysOf(req(r).channel?.platform, r.app);
       return withEnv(keys, () => checkStatus(this.env, r.channel, r.externalId, r.text, r.since, r.post));
-    }, (v) => v.status, r?.app);
+    }, (v) => v.status, r?.app, r?.channel);
   }
 
   refreshToken(r: { channel: T.ChannelRef; app?: T.AppCredentials }): Promise<T.ChannelTokens> {
-    return call('refreshToken', r?.channel?.platform, () => refreshToken(this.env, req(r).channel, keysOf(r.channel?.platform, r.app)), undefined, r?.app);
+    return call('refreshToken', r?.channel?.platform, () => refreshToken(this.env, req(r).channel, keysOf(r.channel?.platform, r.app)), undefined, r?.app, r?.channel);
   }
 
   connectStart(r: { platform: T.Platform; redirectUri: string; app?: T.AppCredentials }): Promise<T.ConnectResult> {
@@ -104,7 +116,7 @@ export class Engine extends WorkerEntrypoint<Env> implements T.Engine {
     return call('fetchMetrics', r?.channel?.platform, async () => {
       const keys = keysOf(req(r).channel?.platform, r.app);
       return withEnv(keys, () => fetchMetrics(this.env, r.channel, r.externalIds));
-    }, undefined, r?.app);
+    }, undefined, r?.app, r?.channel);
   }
 }
 
