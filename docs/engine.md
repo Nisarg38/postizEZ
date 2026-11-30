@@ -43,7 +43,7 @@ The types are in [`engine/src/types.ts`](../engine/src/types.ts); copy them into
 | `validate({ platform, post })` | Checks a post against Postiz's rules for that platform: length (X counts links as 23), media count and types, settings. Offline. |
 | `publish({ channel, post })` | One publish attempt. Returns a `PublishResult`. |
 | `continuePublish({ channel, pending })` | Carries on a `pending` publish. Returns a `PublishResult`. |
-| `checkStatus({ channel, externalId?, text?, since?, post? })` | After an `unclear` result: is the post live? By `externalId`, or by matching `text` (links ignored) among the channel's latest posts since `since` (at most 7 days back). See [Checking a post](#checking-a-post). Read-only. |
+| `checkStatus({ channel, externalId?, text?, since?, post? })` | After an `unclear` result: is the post live? By `externalId`, or by looking for a plain-text `post` among the channel's posts since `since` (at most 7 days back). See [Checking a post](#checking-a-post). Read-only. |
 | `refreshToken({ channel })` | The platform's token refresh. Returns the new `ChannelTokens`. |
 | `connectStart({ platform, redirectUri })` | First step of connecting a channel. |
 | `connectStep({ platform, redirectUri, context, answer })` | The next step, given the answer to the previous one. |
@@ -118,11 +118,11 @@ By `text` (posts since `since`, at most 7 days back), the answer is `live` or `u
 
 The engine reads one bounded list (Bluesky: up to 3 pages). The answer is `live` (with the post's `externalId`) only when all of these hold:
 
-- the post has no link (links change on the way: X shortens them, Mastodon abbreviates them);
-- exactly one post from `since` on matches exactly the text as Postiz sent it (for example `<strong>` becomes Unicode bold), and no other post since `since` less a minute of clock slack comes near either the given or the sent text (the same letters and digits after Unicode compatibility folding, ignoring case and punctuation, or either text containing the other);
+- the post is plain text, given as `post` with `since`: no link (links change on the way: X shortens them, Mastodon abbreviates them) and no markup (Postiz and the providers restyle it, e.g. `<strong>` as Unicode bold), and `text`, if given, is the post's own text;
+- exactly one eligible post from `since` on (never from before it) matches the text exactly, and no other post since `since` less a minute of clock slack, eligible or not, comes near it (the same letters and digits after Unicode compatibility folding, ignoring case and punctuation, or either text containing the other);
 - the list covers everything since `since`, so no second match can be further on: no next page (Mastodon: fewer than 40 posts and no `Link` with `rel="next"`, the header parsed as RFC 8288; Facebook, Instagram: no `paging.next`; X: no `next_token`), or the list, in the API's own order, reaches past the window;
 - the answer is a direct `200` with a JSON media type, not an error envelope, and every entry has the fields the engine needs (id, text, an ISO 8601 time);
-- it is a standalone text post, and so is the candidate. By text the engine confirms only posts without media, link cards, replies, quotes or polls: a candidate with any of those (Facebook attachments; X `attachments`, `referenced_tweets`, `card_uri`, `article` or `note_tweet`; a Mastodon reply, media or poll; a Bluesky `reply` or `embed`) is never taken for it, and a post with media is `unknown` by text. Every platform needs `post` to say so (without it, a caption match could be a text post standing in for a media publish): on X not an article, on Facebook not a story or link post. A Mastodon candidate with a link card or a quote is not plain either. Instagram posts always carry media, so Instagram is never confirmed by text.
+- it is a standalone text post, and so is the candidate. By text the engine confirms only posts without media, link cards, replies, quotes or polls: a candidate with any of those (Facebook attachments; X `attachments`, `referenced_tweets`, `card_uri`, `article` or `note_tweet`; a Mastodon reply, media, poll, link card, quote, content warning or non-public status; a Bluesky `reply`, `embed` or `facets`) is never taken for it, and a post with media is `unknown` by text. Every platform needs `post` to say so (without it, a caption match could be a text post standing in for a media publish): on X not an article, on Facebook not a story or link post. A Mastodon candidate with a link card or a quote is not plain either. Instagram posts always carry media, so Instagram is never confirmed by text.
 
 Bluesky: the engine resolves the account's DID to its current PDS (`did:plc` through `plc.directory`, `did:web` through its domain) and reads from that server, because the SDK writes to the PDS named in the DID document, which may not be the server the account logs in through. The DID document must pass the SDK's own checks (`isValidDidDoc`, `getPdsEndpoint`) and name exactly one public `https` PDS, else the answer is `unknown`. By text, a record is in the window by its `createdAt`, which the engine set when it published. The repository lists records by key, newest first, and Postiz creates posts without a key, so the PDS gives each a TID of its own clock at write time: once a page reaches a key an hour older than the window, no other match can follow. The PDS's `Date` header must be within 10 minutes of the engine's clock for that, else the answer is `unknown`. Bluesky lookups never follow a redirect. Reposts are not in the account's repository.
 
@@ -186,7 +186,7 @@ Methods that return tokens or steps throw when they cannot. Over RPC the caller 
 | `not_supported` | The platform has no such API (e.g. LinkedIn metrics) |
 | `expired` | A sealed blob is expired, tampered with, or for something else; start again |
 | `reconnect` | The platform cannot refresh this channel's tokens: connect it again |
-| `platform` | The platform refused or failed (message says what it said) |
+| `platform` | The platform refused or failed (message says what it said; a failed connect login says only that it failed, since the platform's answer may hold a new token) |
 
 ### Metrics
 

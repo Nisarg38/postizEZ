@@ -165,7 +165,8 @@ async function stepWith(env: Env, platform: Platform, redirectUri: string, base:
       const code = answer.code || answer.oauth_verifier || '';
       if (!code || !state || state !== ctx.state) throw new EngineError('expired', 'This login does not match the one that was started. Start again.');
       const auth = await withRedirectBase(base, () => p.authenticate({ code, codeVerifier: ctx.codeVerifier }, ctx.client)).catch((err) => {
-        throw new EngineError('platform', `${platform} login failed: ${errText(err)}`);
+        // Fixed text: the failure may come after the token exchange, and the platform's message could echo the new token.
+        throw new EngineError('platform', `${platform} login failed; start the connect again`);
       });
       if (typeof auth === 'string') throw new EngineError('platform', auth);
       if (p.isBetweenSteps) {

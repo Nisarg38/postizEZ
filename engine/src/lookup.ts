@@ -284,7 +284,10 @@ const instanceOf = (ch: ChannelRef) => JSON.parse(accountOf(ch).customInstanceDe
 /** Instagram channels hold Postiz's "<page token>___<user token>"; Graph calls take the page token. */
 const graphToken = (ch: ChannelRef) => (ch.platform === 'instagram' ? ch.tokens.accessToken.split('___')[0] : ch.tokens.accessToken);
 
-/** `inWindow`: since `since` less clock slack (counts for ambiguity); `confirm`: at or after `since` (may confirm). */
+/**
+ * `inWindow`: since `since` less clock slack (any such post counts for ambiguity, eligible or not);
+ * `confirm`: a standalone text post at or after `since` (only such a post may confirm).
+ */
 type Item = { text: string; id: string; url?: string; inWindow: boolean; confirm: boolean };
 
 /** The text as Postiz renders it for this platform before sending (HTML to plain or styled text). */
@@ -394,9 +397,13 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
     }
     if ((text === undefined || text === null) && post && typeof post === 'object' && typeof post.text === 'string') text = post.text;
     if (typeof text !== 'string' || !text.trim()) return { status: 'unknown', error: 'pass externalId, or text (and since) to look for the post' };
-    // Links change on the way (X shortens them, Mastodon abbreviates them), so a post with one is never confirmed by text.
+    // Only plain text is confirmed: the post's own text, no markup Postiz or the platform would restyle (its
+    // rendering leaves it as it is), and no link (links change on the way: X shortens, Mastodon abbreviates).
     const sent = rendered(a.platform, text, post);
-    const coverable = textOnly(a.platform, post) && !/https?:\/\/|www\./i.test(text + ' ' + sent);
+    const own = post && typeof post === 'object' && typeof post.text === 'string' ? post.text : undefined;
+    const plainText = own !== undefined && own === text && norm(sent) === norm(text) && !/<[a-z/!]/i.test(text) && !/https?:\/\/|www\./i.test(text);
+    const sinceGiven = Number.isFinite(Number(since)) && Number(since) > 0;
+    const coverable = textOnly(a.platform, post) && plainText && sinceGiven;
     // An exact match is to what Postiz sent (e.g. <strong> as Unicode bold); the given text counts only for near matches.
     const wants = [norm(sent)].filter(Boolean);
     const loose = [...new Set([norm(text), norm(sent)].map(fold).filter(Boolean))];
@@ -405,9 +412,8 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
     // The window: since (no later than now, no earlier than the engine searches), less clock slack.
     const start = Math.min(Math.max(Number.isFinite(sinceMs) ? sinceMs : 0, now - MAX_SEARCH_MS), now);
     const from = start - SLACK_MS;
-    // A confirming post must be from `since` on; a caller clock ahead of the platform's gets the slack, capped at now.
-    const strict = Math.min(start, now - SLACK_MS);
-    const confirmAt = (t: string) => Date.parse(t) >= strict;
+    // A confirming post must be from `since` on (capped at now), never from the slack before it.
+    const confirmAt = (t: string) => Date.parse(t) >= start;
     if (!wants.length || !loose.length) return { status: 'unknown', error: 'the text has nothing to match on besides links' };
     const at = (t: string) => Date.parse(t) >= from;
     /**
@@ -418,7 +424,7 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
      * search never proves a post absent.
      */
     const decide = (items: Item[], covered: boolean): StatusResult => {
-      if (!coverable) return { status: 'unknown', error: 'by text the engine can confirm only a standalone text post, given as post; check by externalId' };
+      if (!coverable) return { status: 'unknown', error: 'by text the engine can confirm only a standalone plain-text post without links, given as post, with since; check by externalId' };
       const inWindow = items.filter((i) => i.inWindow);
       const exact = inWindow.filter((i) => i.confirm && wants.includes(norm(i.text)));
       const near = inWindow.filter((i) => {
@@ -432,9 +438,9 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
       return { status: 'unknown', error: 'no post since then matches this text, but a search by text cannot prove a post is absent; check by externalId' };
     };
     /** Newest first, as the API orders them: covered when there is no next page, or the last post is older than the window. */
-    const byTime = (raw: { text: string; at: string; id: string; url?: string }[], more: boolean): StatusResult => {
+    const byTime = (raw: { text: string; at: string; id: string; url?: string; plain: boolean }[], more: boolean): StatusResult => {
       for (let i = 1; i < raw.length; i++) if (Date.parse(raw[i].at) > Date.parse(raw[i - 1].at)) throw new Unknown(200);
-      const items = raw.map((r) => ({ text: r.text, id: r.id, url: r.url, inWindow: at(r.at), confirm: confirmAt(r.at) }));
+      const items = raw.map((r) => ({ text: r.text, id: r.id, url: r.url, inWindow: at(r.at), confirm: r.plain && confirmAt(r.at) }));
       return decide(items, !more || (items.length > 0 && !items[items.length - 1].inWindow));
     };
     const field = (v: unknown) => (v === undefined || v === null ? '' : typeof v === 'string' ? v : null);
@@ -447,9 +453,10 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
         const statuses = list(proof(r));
         if (statuses.some((s) => !isObj(s) || !isStr(s.id) || !isTime(s.created_at) || typeof s.content !== 'string')) throw new Unknown(200);
         const more = statuses.length >= 40 || hasNextLink(r.headers.get('link') || '');
-        // A candidate is a standalone text status: not a reply, no media, poll, boost, link card or quote.
-        const plain = (st: any) => (st.in_reply_to_id === null || st.in_reply_to_id === undefined) && Array.isArray(st.media_attachments) && st.media_attachments.length === 0 && !st.poll && !st.reblog && !st.card && !st.quote;
-        return byTime(statuses.map((st) => ({ text: plain(st) ? st.content : '', at: st.created_at, id: st.id, url: isStr(st.url) ? st.url : undefined })), more);
+        // A confirming candidate is a standalone public text status, as Postiz posts it: not a reply, no media, poll,
+        // boost, link card, quote or content warning.
+        const plain = (st: any) => (st.in_reply_to_id === null || st.in_reply_to_id === undefined) && Array.isArray(st.media_attachments) && st.media_attachments.length === 0 && !st.poll && !st.reblog && !st.card && !st.quote && st.visibility === 'public' && !st.spoiler_text;
+        return byTime(statuses.map((st) => ({ text: st.content, at: st.created_at, id: st.id, url: isStr(st.url) ? st.url : undefined, plain: plain(st) })), more);
       }
       case 'bluesky': {
         // The account's own repository: only its own posts, and no AppView lag. It is ordered by
@@ -475,9 +482,9 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
             if (prev !== undefined && !(rkey < prev)) throw new Unknown(200); // not in the documented order
             prev = rkey;
             // In the window by createdAt, which the engine set when it published (keys only bound the scan).
-            // A candidate is a standalone text post: no reply, no embed (images, video, link card, quote).
-            const plain = rec.value.reply === undefined && rec.value.embed === undefined;
-            items.push({ text: plain ? rec.value.text : '', id: rec.uri, url: `https://bsky.app/profile/${did}/post/${rkey}`, inWindow: at(rec.value.createdAt), confirm: confirmAt(rec.value.createdAt) });
+            // A confirming candidate is a standalone text post: no reply, no embed (images, video, link card, quote), no facets (links, mentions, tags).
+            const plain = rec.value.reply === undefined && rec.value.embed === undefined && (rec.value.facets === undefined || (Array.isArray(rec.value.facets) && rec.value.facets.length === 0));
+            items.push({ text: rec.value.text, id: rec.uri, url: `https://bsky.app/profile/${did}/post/${rkey}`, inWindow: at(rec.value.createdAt), confirm: plain && confirmAt(rec.value.createdAt) });
           }
           // The whole repository, or past the window by key: no other match can follow.
           if (!r.cursor || (prev !== undefined && prev < floor)) return decide(items, true);
@@ -493,7 +500,7 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
         // A candidate must look like the post asked about: photos for a photo post, no photos for a text post.
         // A candidate is a text post: no attachments at all.
         const fits = (p: any) => p.attachments === undefined || p.attachments.data.length === 0;
-        return byTime(data.map((p) => ({ text: fits(p) ? field(p.message)! : '', at: p.created_time, id: p.id, url: isStr(p.permalink_url) ? p.permalink_url : undefined })), !!r.paging?.next);
+        return byTime(data.map((p) => ({ text: field(p.message)!, at: p.created_time, id: p.id, url: isStr(p.permalink_url) ? p.permalink_url : undefined, plain: fits(p) })), !!r.paging?.next);
       }
       case 'instagram':
         return decide([], false); // every Instagram post carries media: never confirmed by text
@@ -512,7 +519,7 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
         // A candidate is a standalone text tweet: no attachments (media, poll), no quote or reply.
         // A candidate is a standalone text tweet: no attachments (media, poll), quote, card, article or long-post body.
         const fits = (t: any) => ['attachments', 'referenced_tweets', 'card_uri', 'article', 'note_tweet'].every((k) => t[k] === undefined);
-        return decide(tweets.map((t) => ({ text: fits(t) ? t.text : '', id: t.id, url: `https://x.com/i/status/${t.id}`, inWindow: true, confirm: confirmAt(t.created_at) })), !r.meta.next_token);
+        return decide(tweets.map((t) => ({ text: t.text, id: t.id, url: `https://x.com/i/status/${t.id}`, inWindow: true, confirm: fits(t) && confirmAt(t.created_at) })), !r.meta.next_token);
       }
       default:
         return { status: 'unknown', error: `${a.platform} posts can only be checked by externalId` };
