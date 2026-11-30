@@ -115,7 +115,7 @@ export type PostMetrics = { likes: number; comments: number };
 //   OAuth redirect (X, LinkedIn)          redirect -> done
 //   app-password form (Bluesky)           form -> done
 //   instance, then redirect (Mastodon)    form -> redirect -> done
-//   sign-in, then page pick (Meta)        redirect -> choose -> done
+//   sign-in, then page pick (Meta)        redirect -> choose -> done (once per page picked)
 
 export type FormField = { name: string; label: string; type: 'text' | 'password' | 'url'; required?: boolean; help?: string };
 
@@ -124,8 +124,12 @@ export type ConnectStep =
   | { kind: 'redirect'; url: string }
   /** Show a form; the submitted values (by field name) are the next answer. `error` re-asks after a bad answer. */
   | { kind: 'form'; title: string; fields: FormField[]; error?: string }
-  /** Pick one, e.g. the Facebook page or Instagram account to post as. The answer is `{ choice: <option id> }`. */
-  | { kind: 'choose'; title: string; options: { id: string; label: string; picture?: string }[]; error?: string }
+  /**
+   * Pick one, e.g. the Facebook page or Instagram account to post as. The answer is `{ choice: <option id> }`.
+   * (added) `multiple`: the caller may connect several options: it answers the same `context` once
+   * per option chosen, and each answer returns that option's own `done` (its own tokens and account).
+   */
+  | { kind: 'choose'; title: string; options: { id: string; label: string; picture?: string }[]; multiple?: boolean; error?: string }
   /** Finished: the app encrypts and stores the tokens. */
   | { kind: 'done'; tokens: ChannelTokens; account: ConnectedAccount };
 

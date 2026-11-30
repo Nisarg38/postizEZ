@@ -272,6 +272,30 @@ test('connect Facebook: sign-in, then pick a page, then done with the page token
   assert.equal(done.step.account.name, 'Page Two');
 });
 
+test('connect Facebook: several Pages from one login, each with its own Page token', async () => {
+  const e = engine();
+  const start = await e.connectStart({ platform: 'facebook', redirectUri: redirect('facebook') });
+  const q = query(start.step.url);
+  metaLogin(q.scope);
+  const choose = await e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: start.context, answer: { code: 'fb-code', state: q.state } });
+  assert.equal(choose.step.kind, 'choose');
+  assert.equal(choose.step.multiple, true, 'Pages can be picked together');
+  assert.equal(choose.step.title, 'Choose the Facebook Pages to post as');
+  // The same context answers once per Page; each answer is that Page alone.
+  const [one, two] = await Promise.all(['p1', 'p2'].map((choice) => e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: choose.context, answer: { choice } })));
+  assert.deepEqual([one.step.kind, two.step.kind], ['done', 'done']);
+  assert.deepEqual(one.step.tokens, { accessToken: 'page-one-token' });
+  assert.deepEqual(two.step.tokens, { accessToken: 'page-two-token' });
+  assert.deepEqual([one.step.account.externalId, two.step.account.externalId], ['p1', 'p2']);
+  // Answering one Page again still works (a retry), and a bad pick keeps `multiple`.
+  const repeat = await e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: choose.context, answer: { choice: 'p1' } });
+  assert.deepEqual(repeat.step.tokens, { accessToken: 'page-one-token' });
+  const bad = await e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: choose.context, answer: { choice: 'p1,p2' } });
+  assert.equal(bad.step.kind, 'choose');
+  assert.equal(bad.step.multiple, true);
+  assert.ok(bad.step.error);
+});
+
 test('connect Instagram: sign-in, then pick the linked account', async () => {
   const e = engine();
   const start = await e.connectStart({ platform: 'instagram', redirectUri: redirect('instagram') });
@@ -283,6 +307,7 @@ test('connect Instagram: sign-in, then pick the linked account', async () => {
   const choose = await e.connectStep({ platform: 'instagram', redirectUri: redirect('instagram'), context: start.context, answer: { code: 'ig-code', state: q.state } });
   assert.equal(choose.step.kind, 'choose');
   assert.deepEqual(choose.step.options.map((o) => o.id), ['ig1']);
+  assert.equal(choose.step.multiple, true);
 
   route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1\?fields=access_token/, () => json({ access_token: 'ig-page-token', name: 'Page One' }));
   route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/ig1\?fields=username/, () => json({ id: 'ig1', name: 'IG One', username: 'igone', profile_picture_url: 'https://ig.example.com/1.jpg' }));
@@ -291,6 +316,39 @@ test('connect Instagram: sign-in, then pick the linked account', async () => {
   assert.match(done.step.tokens.accessToken, /^ig-page-token/); // Postiz keeps the user token alongside
   assert.equal(done.step.account.externalId, 'ig1');
   assert.equal(done.step.account.username, 'igone');
+});
+
+test('connect Instagram: several accounts (each on its own Page) from one login, each with its own token', async () => {
+  const e = engine();
+  const start = await e.connectStart({ platform: 'instagram', redirectUri: redirect('instagram') });
+  const q = query(start.step.url);
+  metaLogin(q.scope);
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/oauth\/access_token\?client_id/, () => json({ access_token: 'short-user' }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/me\/accounts/, () => json({ data: [
+    { id: 'p1', name: 'Page One', instagram_business_account: { id: 'ig1' } },
+    { id: 'p2', name: 'Page Two', instagram_business_account: { id: 'ig2' } },
+    { id: 'p3', name: 'No IG' },
+  ] }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/ig1\?fields=name,profile_picture_url/, () => json({ name: 'IG One' }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/ig2\?fields=name,profile_picture_url/, () => json({ name: 'IG Two' }));
+  const choose = await e.connectStep({ platform: 'instagram', redirectUri: redirect('instagram'), context: start.context, answer: { code: 'ig-code', state: q.state } });
+  assert.equal(choose.step.kind, 'choose');
+  assert.equal(choose.step.multiple, true);
+  assert.equal(choose.step.title, 'Choose the Instagram accounts to post as');
+  assert.deepEqual(choose.step.options.map((o) => o.id), ['ig1', 'ig2']);
+
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1\?fields=access_token/, () => json({ access_token: 'ig-page-one', name: 'Page One' }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p2\?fields=access_token/, () => json({ access_token: 'ig-page-two', name: 'Page Two' }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/ig1\?fields=username/, () => json({ id: 'ig1', name: 'IG One', username: 'igone' }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/ig2\?fields=username/, () => json({ id: 'ig2', name: 'IG Two', username: 'igtwo' }));
+  const one = await e.connectStep({ platform: 'instagram', redirectUri: redirect('instagram'), context: choose.context, answer: { choice: 'ig1' } });
+  const two = await e.connectStep({ platform: 'instagram', redirectUri: redirect('instagram'), context: choose.context, answer: { choice: 'ig2' } });
+  assert.deepEqual([one.step.kind, two.step.kind], ['done', 'done']);
+  // Each account's token is its own Page's token (Postiz's "<page token>___<user token>").
+  assert.match(one.step.tokens.accessToken, /^ig-page-one___/);
+  assert.match(two.step.tokens.accessToken, /^ig-page-two___/);
+  assert.deepEqual([one.step.account.externalId, two.step.account.externalId], ['ig1', 'ig2']);
+  assert.deepEqual([one.step.account.username, two.step.account.username], ['igone', 'igtwo']);
 });
 
 // ── publish / continuePublish ────────────────────────────────────────────────

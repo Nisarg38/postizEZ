@@ -89,6 +89,7 @@ function publicAccount(a: { externalId: string; name?: unknown; username?: unkno
 }
 const clean = <T extends Record<string, unknown>>(o: T) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined && v !== null && v !== '')) as T;
 
+const pickTitle = (platform: Platform) => (platform === 'instagram' ? 'Choose the Instagram accounts to post as' : 'Choose the Facebook Pages to post as');
 const blueskyForm = (error?: string): ConnectStep => ({
   kind: 'form',
   title: 'Connect Bluesky',
@@ -220,7 +221,7 @@ async function stepWith(env: Env, platform: Platform, redirectUri: string, base:
         while (options.length && bytes(options) > budget) options = options.slice(0, Math.floor(options.length * 0.8));
         return next(
           env, platform, redirectUri,
-          { kind: 'choose', title: platform === 'instagram' ? 'Choose the Instagram account to post as' : 'Choose the Facebook Page to post as', options: options.map(({ pageId: _, ...o }) => o) },
+          { kind: 'choose', title: pickTitle(platform), options: options.map(({ pageId: _, ...o }) => o), multiple: true },
           { phase: 'page', token: auth.accessToken, pages: options, ...app }
         );
       }
@@ -241,9 +242,11 @@ async function stepWith(env: Env, platform: Platform, redirectUri: string, base:
     }
 
     case 'page': {
+      // `multiple`: this context may be answered once per option chosen (each answer is one `choice`
+      // and returns that option's `done`), until it expires. Nothing here is used up by an answer.
       const page = ctx.pages.find((pg) => pg.id === answer.choice);
       const options = ctx.pages.map(({ pageId: _, ...o }) => o);
-      if (!page) return next(env, platform, redirectUri, { kind: 'choose', title: 'Choose one of these', options, error: 'Pick one of the listed options.' }, ctx);
+      if (!page) return next(env, platform, redirectUri, { kind: 'choose', title: pickTitle(platform), options, multiple: true, error: 'Pick one of the listed options.' }, ctx);
       // Fixed text: the request carried the user token, and the platform's message could echo it.
       const info = await p.fetchPageInformation!(ctx.token, { ...page, page: page.id } as any).catch(() => {
         throw new EngineError('platform', `${say.failed(platform, 'page selection', lastSignal())}; start the connect again`, reasonOf(lastSignal()));
