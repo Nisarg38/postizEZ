@@ -58,7 +58,9 @@ async function get(url: string, headers: Record<string, string> = {}, follow = t
       current = next;
       continue;
     }
-    const json = JSON_TYPE.test(res.headers.get('content-type') || '');
+    const type = res.headers.get('content-type') || '';
+    // A problem document (RFC 9457) is an error, whatever else it says.
+    const json = JSON_TYPE.test(type) && !/^application\/problem\+json/i.test(type);
     const raw = await res.text().catch(() => {
       throw new Unknown(res.status);
     });
@@ -185,7 +187,8 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string)
           // Live: a direct JSON 200 with the tweet and nothing contradicting it (no errors alongside).
           // The body holds only the tweet (and its includes): no errors, problem title, detail or status beside it.
           if (r.status === 200 && r.json && r.hops === 0 && isObj(r.body) && isObj(r.body.data) && Object.keys(r.body).every((k) => k === 'data' || k === 'includes')) {
-            if (r.body.data.id !== id) throw new Unknown(200);
+            // The tweet itself: its id and its text.
+            if (r.body.data.id !== id || typeof r.body.data.text !== 'string') throw new Unknown(200);
             return live(`https://x.com/i/status/${id}`);
           }
           // Documented: 200, no data, and exactly one resource-not-found error for this tweet id.
@@ -202,7 +205,8 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string)
           // account's private status), and a status id does not say whose it is: by id, live or unknown.
           const r = await get(`${instanceOf(ch)}/api/v1/statuses/${encodeURIComponent(id)}`, { authorization: `Bearer ${token}` }, false);
           const s = ok(r);
-          if (s.id !== id) throw new Unknown(r.status);
+          // The status itself: its id, content and time, posted by this account.
+          if (s.id !== id || typeof s.content !== 'string' || !isStr(s.created_at) || !isObj(s.account) || s.account.id !== a.internalId) throw new Unknown(r.status);
           return live(s.url);
         }
         case 'bluesky': {
@@ -224,8 +228,9 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string)
           // Live means published: a Page post must say is_published; a video or Reel (a bare id, assigned at
           // upload) must be published with its publishing phase complete, as the publish flow requires.
           const video = !id.includes('_');
-          const r = ok(await get(`${GRAPH}/${encodeURIComponent(id)}?fields=${video ? 'permalink_url,id,published,status' : 'permalink_url,id,is_published'}&access_token=${encodeURIComponent(token)}`, {}, false));
-          if (r.id !== id || r.error) throw new Unknown(200);
+          const r = ok(await get(`${GRAPH}/${encodeURIComponent(id)}?fields=${video ? 'permalink_url,id,created_time,published,status' : 'permalink_url,id,created_time,is_published'}&access_token=${encodeURIComponent(token)}`, {}, false));
+          // The post itself: its id and its creation time (any Graph object has an id).
+          if (r.id !== id || r.error || !isStr(r.created_time)) throw new Unknown(200);
           const phases = [r.status?.uploading_phase, r.status?.processing_phase, r.status?.publishing_phase];
           const failed = r.status?.video_status === 'error' || phases.some((ph: any) => ph?.status === 'error');
           const published = video ? r.published === true && r.status?.publishing_phase?.status === 'complete' && !failed : r.is_published === true;
@@ -233,15 +238,16 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string)
           return live(r.permalink_url);
         }
         case 'instagram': {
-          const r = ok(await get(`${GRAPH}/${encodeURIComponent(id)}?fields=permalink,id&access_token=${encodeURIComponent(token)}`, {}, false));
-          if (r.id !== id || r.error) throw new Unknown(200);
+          const r = ok(await get(`${GRAPH}/${encodeURIComponent(id)}?fields=permalink,id,media_type,timestamp&access_token=${encodeURIComponent(token)}`, {}, false));
+          // A media post itself: its id, media type and time (any Graph object has an id).
+          if (r.id !== id || r.error || !isStr(r.media_type) || !isStr(r.timestamp)) throw new Unknown(200);
           return live(r.permalink);
         }
         case 'linkedin': {
           const r = ok(await get(`https://api.linkedin.com/rest/posts/${encodeURIComponent(id)}`, {
             authorization: `Bearer ${token}`, 'LinkedIn-Version': LINKEDIN_VERSION, 'X-Restli-Protocol-Version': '2.0.0',
           }, false));
-          if (r.id !== id) throw new Unknown(200);
+          if (r.id !== id || !isStr(r.author)) throw new Unknown(200);
           // Live means published, not a draft or a post still being processed.
           if (r.lifecycleState !== 'PUBLISHED') return { status: 'unknown', error: 'linkedin has this post, but it is not published' };
           return live(`https://www.linkedin.com/feed/update/${id}`);

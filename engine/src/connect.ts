@@ -64,6 +64,29 @@ const next = async (env: Env, platform: Platform, redirectUri: string, step: Con
 });
 const sameApp = (a?: AppCredentials, b?: AppCredentials) => (!a && !b) || (!!a && !!b && a.clientId === b.clientId && a.clientSecret === b.clientSecret);
 const done = (tokens: ChannelTokens, account: ConnectedAccount): ConnectResult => ({ step: { kind: 'done', tokens, account }, context: '' });
+
+/** A public text field from the platform: a string (of reasonable length), or nothing. */
+const str = (v: unknown, max = 1000) => (typeof v === 'string' && v && v.length <= max ? v : undefined);
+/** The credentials known at a step, and their parts (Instagram's "<page>___<user>"), to keep out of public fields. */
+const credentials = (...values: unknown[]) =>
+  values.filter((v): v is string => typeof v === 'string').flatMap((v) => [v, ...v.split('___')]).filter((v) => v.length >= 8);
+const bears = (v: string | undefined, known: string[]) => !!v && known.some((k) => v.includes(k) || v.includes(encodeURIComponent(k)));
+/**
+ * The account to return: string fields only; a picture or username carrying a known credential is
+ * left out, and a name or id carrying one fails the connect (fixed text).
+ */
+function publicAccount(a: { externalId: string; name?: unknown; username?: unknown; picture?: unknown; instance?: string }, known: string[]): ConnectedAccount {
+  const username = str(a.username, 200);
+  const name = str(a.name, 200) || username || a.externalId;
+  if (bears(a.externalId, known) || bears(name, known)) throw new EngineError('platform', 'the platform returned an unexpected account; start the connect again');
+  return clean({
+    externalId: a.externalId,
+    name,
+    username: bears(username, known) ? undefined : username,
+    picture: bears(str(a.picture), known) ? undefined : str(a.picture),
+    instance: a.instance,
+  });
+}
 const clean = <T extends Record<string, unknown>>(o: T) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined && v !== null && v !== '')) as T;
 
 const blueskyForm = (error?: string): ConnectStep => ({
@@ -140,7 +163,7 @@ async function stepWith(env: Env, platform: Platform, redirectUri: string, base:
       if (typeof auth === 'string') return next(env, platform, redirectUri, blueskyForm(auth.startsWith('Invalid') ? 'Bluesky did not accept that handle and app password.' : auth), ctx);
       return done(
         clean({ accessToken: auth.accessToken, refreshToken: auth.refreshToken, extra: { service, identifier: handle, appPassword: password } }),
-        clean({ externalId: String(auth.id), name: auth.name || auth.username, username: auth.username, picture: auth.picture })
+        publicAccount({ externalId: String(auth.id), name: auth.name, username: auth.username, picture: auth.picture }, credentials(auth.accessToken, auth.refreshToken, password))
       );
     }
 
@@ -173,13 +196,23 @@ async function stepWith(env: Env, platform: Platform, redirectUri: string, base:
       if (typeof auth === 'string') throw new EngineError('platform', auth);
       if (p.isBetweenSteps) {
         // Facebook/Instagram: the login is a person; the channel is a Page or an Instagram account.
-        const pages: any[] = await (p as any).pages(auth.accessToken).catch((err: any) => {
-          throw new EngineError('platform', `${platform} did not list your pages: ${errText(err)}`);
+        // Fixed text: the request carried the user token, and the platform's message could echo it.
+        const pages: any[] = await (p as any).pages(auth.accessToken).catch(() => {
+          throw new EngineError('platform', `${platform} did not list your pages; start the connect again`);
         });
         if (!pages.length) throw new EngineError('platform', platform === 'instagram' ? 'No Instagram professional account is linked to a Facebook Page you manage.' : 'No Facebook Page found for this login.');
-        let options: PageOption[] = pages.slice(0, MAX_PAGES).map((pg) =>
-          clean({ id: String(pg.id), pageId: pg.pageId ? String(pg.pageId) : undefined, label: String(pg.name || pg.username || pg.id).slice(0, 100), picture: typeof pg.picture?.data?.url === 'string' && pg.picture.data.url.length <= 1000 && !pg.picture.data.url.includes(auth.accessToken) && !String(auth.accessToken).split('___').some((t: string) => t.length >= 12 && pg.picture.data.url.includes(t)) ? pg.picture.data.url : undefined })
-        );
+        // Every public field is kept clear of the user token and of the Page tokens in this listing.
+        const known = credentials(auth.accessToken, ...pages.map((pg) => pg?.access_token));
+        let options: PageOption[] = pages.slice(0, MAX_PAGES).filter((pg) => pg && (typeof pg.id === 'string' || typeof pg.id === 'number') && !bears(String(pg.id), known)).map((pg) => {
+          const label = str(pg.name, 100) || str(pg.username, 100) || String(pg.id);
+          const picture = str(pg.picture?.data?.url);
+          return clean({
+            id: String(pg.id),
+            pageId: typeof pg.pageId === 'string' || typeof pg.pageId === 'number' ? String(pg.pageId) : undefined,
+            label: bears(label, known) ? String(pg.id) : label,
+            picture: bears(picture, known) ? undefined : picture,
+          });
+        });
         // Keep the sealed context small: drop pictures, then options, until it fits.
         const bytes = (o: unknown) => new TextEncoder().encode(JSON.stringify(o)).length;
         const budget = 36_000 - bytes(auth.accessToken); // the sealed blob is base64 of this plus a little
@@ -198,26 +231,28 @@ async function stepWith(env: Env, platform: Platform, redirectUri: string, base:
         expiresAt: expiry(auth.expiresIn),
         extra: ctx.client ? { instance: ctx.client.instanceUrl } : undefined,
       });
-      return done(tokens, clean({
+      return done(tokens, publicAccount({
         externalId: instance ? `${auth.id}@${instance}` : String(auth.id),
-        name: auth.name || auth.username,
+        name: auth.name,
         username: auth.username,
         picture: auth.picture,
         instance,
-      }));
+      }, credentials(auth.accessToken, auth.refreshToken, ctx.client?.client_secret)));
     }
 
     case 'page': {
       const page = ctx.pages.find((pg) => pg.id === answer.choice);
       const options = ctx.pages.map(({ pageId: _, ...o }) => o);
       if (!page) return next(env, platform, redirectUri, { kind: 'choose', title: 'Choose one of these', options, error: 'Pick one of the listed options.' }, ctx);
-      const info = await p.fetchPageInformation!(ctx.token, { ...page, page: page.id } as any).catch((err: any) => {
-        throw new EngineError('platform', `${platform} did not return that page: ${errText(err)}`);
+      // Fixed text: the request carried the user token, and the platform's message could echo it.
+      const info = await p.fetchPageInformation!(ctx.token, { ...page, page: page.id } as any).catch(() => {
+        throw new EngineError('platform', `${platform} did not return that page; start the connect again`);
       });
       // Instagram's token is Postiz's "<page token>___<user token>"; both parts must be there.
       if (!info?.access_token || String(info.access_token).split('___').some((t) => !t || t === 'undefined')) throw new EngineError('platform', `${platform} gave no token for that page; you may need a full role on it`);
       // Page tokens from a long-lived user token don't expire.
-      return done({ accessToken: info.access_token }, clean({ externalId: String(info.id), name: info.name, username: info.username, picture: info.picture }));
+      // Public fields are kept clear of the user token (from the sealed context) and the Page token.
+      return done({ accessToken: info.access_token }, publicAccount({ externalId: String(info.id), name: info.name, username: info.username, picture: info.picture }, credentials(ctx.token, info.access_token)));
     }
   }
   throw new EngineError('expired', 'Unknown connect step. Start again.');

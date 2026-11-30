@@ -436,7 +436,7 @@ test('error mapping: X answers are judged by their status code', async () => {
 
 test('checkStatus: by id, and unknown', async () => {
   const e = engine();
-  route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/555/, () => json({ id: '555', url: 'https://social.example.org/@tester/555' }));
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/555/, () => json({ id: '555', url: 'https://social.example.org/@tester/555', content: '<p>hi</p>', created_at: '2026-11-30T10:00:00.000Z', account: { id: '1099' } }));
   route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/556/, () => json({ error: 'Record not found' }, 404));
   mastoMe();
   assert.deepEqual(await e.checkStatus({ channel: masto, externalId: '555' }), { status: 'live', url: 'https://social.example.org/@tester/555' });
@@ -567,7 +567,7 @@ test('Instagram lookups use the page part of the token connect returned', async 
   const ig = { platform: 'instagram', externalId: 'ig1', tokens: { accessToken: 'ig-page-token___long-user' } };
   route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/m1\?fields=permalink/, (r) => {
     assert.equal(query(r.url).access_token, 'ig-page-token');
-    return json({ id: 'm1', permalink: 'https://instagram.com/p/m1' });
+    return json({ id: 'm1', permalink: 'https://instagram.com/p/m1', media_type: 'IMAGE', timestamp: '2026-11-30T10:00:00+0000' });
   });
   assert.deepEqual(await engine().checkStatus({ channel: ig, externalId: 'm1' }), { status: 'live', url: 'https://instagram.com/p/m1' });
   route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/m1\?fields=like_count/, (r) => {
@@ -1205,11 +1205,11 @@ test('Bluesky by id never answers missing, and does not sign in', async () => {
 
 test('Facebook by id: live only when published', async () => {
   const ask = (id) => engine().checkStatus({ channel: fb, externalId: id });
-  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1_20\?/, () => json({ id: 'p1_20', permalink_url: 'u20', is_published: false }));
-  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1_21\?/, () => json({ id: 'p1_21', permalink_url: 'u21', is_published: true }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1_20\?/, () => json({ id: 'p1_20', permalink_url: 'u20', created_time: '2026-11-30T10:00:00+0000', is_published: false }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1_21\?/, () => json({ id: 'p1_21', permalink_url: 'u21', created_time: '2026-11-30T10:00:00+0000', is_published: true }));
   route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/7001\?/, () => json({ id: '7001', published: false, status: { publishing_phase: { status: 'complete' } } }));
   route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/7002\?/, () => json({ id: '7002', published: true, status: { processing_phase: { status: 'in_progress' }, publishing_phase: { status: 'not_started' } } }));
-  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/7003\?/, () => json({ id: '7003', permalink_url: 'u7003', published: true, status: { publishing_phase: { status: 'complete' } } }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/7003\?/, () => json({ id: '7003', permalink_url: 'u7003', created_time: '2026-11-30T10:00:00+0000', published: true, status: { publishing_phase: { status: 'complete' } } }));
   assert.equal((await ask('p1_20')).status, 'unknown', 'an unpublished Page post');
   assert.deepEqual(await ask('p1_21'), { status: 'live', url: 'u21' });
   assert.equal((await ask('7001')).status, 'unknown', 'a draft Reel');
@@ -1361,7 +1361,7 @@ test('by id, live needs a direct JSON answer that is the post, with nothing cont
 });
 
 test('returned addresses and profile fields carrying a credential are left out or refused', async () => {
-  route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/802/, () => json({ id: '802', url: 'https://social.example.org/@t/802?token=masto-access-token-1' }));
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/802/, () => json({ id: '802', url: 'https://social.example.org/@t/802?token=masto-access-token-1', content: '<p>hi</p>', created_at: '2026-11-30T10:00:00.000Z', account: { id: '1099' } }));
   const ch = { ...masto, tokens: { ...masto.tokens, accessToken: 'masto-access-token-1' } };
   assert.deepEqual(await engine().checkStatus({ channel: ch, externalId: '802' }), { status: 'live' });
 
@@ -1395,7 +1395,7 @@ test('by id: X answers must not contradict themselves; LinkedIn must be publishe
   route(/GET https:\/\/api\.x\.com\/2\/tweets\/111/, () => json({ errors: [{ type: 'https://api.twitter.com/2/problems/resource-not-found', resource_type: 'tweet', resource_id: '111', parameter: 'id', value: '222' }] }));
   assert.equal((await engine().checkStatus({ channel: xch, externalId: '111' })).status, 'unknown', 'not found for another value');
   route(/GET https:\/\/api\.linkedin\.com\/rest\/posts\/urn%3Ali%3Ashare%3A1/, () => json({ id: 'urn:li:share:1', lifecycleState: 'DRAFT' }));
-  route(/GET https:\/\/api\.linkedin\.com\/rest\/posts\/urn%3Ali%3Ashare%3A2/, () => json({ id: 'urn:li:share:2', lifecycleState: 'PUBLISHED' }));
+  route(/GET https:\/\/api\.linkedin\.com\/rest\/posts\/urn%3Ali%3Ashare%3A2/, () => json({ id: 'urn:li:share:2', author: 'urn:li:person:abc', lifecycleState: 'PUBLISHED' }));
   assert.equal((await engine().checkStatus({ channel: li, externalId: 'urn:li:share:1' })).status, 'unknown', 'a draft');
   assert.deepEqual(await engine().checkStatus({ channel: li, externalId: 'urn:li:share:2' }), { status: 'live', url: 'https://www.linkedin.com/feed/update/urn:li:share:2' });
 });
@@ -1429,4 +1429,72 @@ test('connect: tokens obtained during the connect never show up outside tokens',
   const bad = await m.connectStep({ platform: 'mastodon', redirectUri: redirect('mastodon'), context: ms2.context, answer: { instance: 'social.example.org' } });
   assert.equal(bad.step.kind, 'form');
   assert.doesNotMatch(JSON.stringify(bad), /mastoClientSecretValue/);
+});
+
+test('by id, live needs the post itself, not just a matching id, and never a problem document', async () => {
+  route(/GET https:\/\/api\.x\.com\/2\/tweets\/140/, () => json({ data: { id: '140' } }));
+  assert.equal((await engine().checkStatus({ channel: xch, externalId: '140' })).status, 'unknown', 'X: an id without text');
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/810/, () => new Response(JSON.stringify({ id: '810', status: 404, content: 'x', created_at: '2026-11-30T10:00:00Z', account: { id: '1099' } }), { headers: { 'content-type': 'application/problem+json' } }));
+  assert.equal((await engine().checkStatus({ channel: masto, externalId: '810' })).status, 'unknown', 'a problem document');
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/811/, () => json({ id: '811' }));
+  assert.equal((await engine().checkStatus({ channel: masto, externalId: '811' })).status, 'unknown', 'Mastodon: an id alone');
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/812/, () => json({ id: '812', content: 'x', created_at: '2026-11-30T10:00:00Z', account: { id: '7' } }));
+  assert.equal((await engine().checkStatus({ channel: masto, externalId: '812' })).status, 'unknown', 'Mastodon: another account\'s status');
+  const ig = { platform: 'instagram', externalId: 'ig1', tokens: { accessToken: 'a___b' } };
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/m9\?/, () => json({ id: 'm9' }));
+  assert.equal((await engine().checkStatus({ channel: ig, externalId: 'm9' })).status, 'unknown', 'Instagram: an id alone');
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1_60\?/, () => json({ id: 'p1_60', is_published: true }));
+  assert.equal((await engine().checkStatus({ channel: fb, externalId: 'p1_60' })).status, 'unknown', 'Facebook: no creation time');
+  route(/GET https:\/\/api\.linkedin\.com\/rest\/posts\/urn%3Ali%3Ashare%3A3/, () => json({ id: 'urn:li:share:3', lifecycleState: 'PUBLISHED' }));
+  assert.equal((await engine().checkStatus({ channel: li, externalId: 'urn:li:share:3' })).status, 'unknown', 'LinkedIn: no author');
+});
+
+test('Meta connect: no public field or error carries the user or Page token; profile fields are strings', async () => {
+  const USER = 'long-user-token-0123456789';
+  const PAGE = 'page-token-abcdefghijkl';
+  const start = async () => {
+    const e = engine();
+    const st = await e.connectStart({ platform: 'facebook', redirectUri: redirect('facebook') });
+    const q = query(st.step.url);
+    metaLogin(q.scope);
+    route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/oauth\/access_token\?grant_type=fb_exchange_token/, () => json({ access_token: USER }));
+    return { e, st, q };
+  };
+  let { e, st, q } = await start();
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/me\/accounts/, () => json({ data: [{ id: 'p1', name: `Page ${USER}`, access_token: PAGE, picture: { data: { url: `https://fb.example.com/p.jpg?t=${PAGE}` } } }] }));
+  const choose = await e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: st.context, answer: { code: 'c', state: q.state } });
+  assert.equal(choose.step.kind, 'choose');
+  assert.deepEqual(choose.step.options, [{ id: 'p1', label: 'p1' }]);
+  // The final step: a picture carrying the user token (known only from the sealed context) is left out.
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/me\/accounts/, () => json({ data: [{ id: 'p1', name: 'Page One', access_token: PAGE, picture: { data: { url: `https://fb.example.com/p.jpg?u=${USER}` } } }] }));
+  const done = await e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: choose.context, answer: { choice: 'p1' } });
+  assert.equal(done.step.kind, 'done');
+  assert.deepEqual(done.step.account, { externalId: 'p1', name: 'Page One' });
+  // A name carrying a token fails the connect rather than return it.
+  const c3 = await start();
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/me\/accounts/, () => json({ data: [{ id: 'p1', name: `Page ${USER}`, access_token: PAGE }] }));
+  const ch3 = await c3.e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: c3.st.context, answer: { code: 'c', state: c3.q.state } });
+  await assert.rejects(c3.e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: ch3.context, answer: { choice: 'p1' } }), (err) => err.code === 'platform' && !err.message.includes(USER));
+  // Errors after the user token was sent are fixed text.
+  ({ e, st, q } = await start());
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/me\/accounts/, () => json({ error: { message: `bad token ${USER}` } }, 400));
+  await assert.rejects(e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: st.context, answer: { code: 'c', state: q.state } }), (err) => !err.message.includes(USER));
+  ({ e, st, q } = await start());
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/me\/accounts/, () => json({ data: [{ id: 'p1', name: 'Page One', access_token: PAGE }] }));
+  const ch2 = await e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: st.context, answer: { code: 'c', state: q.state } });
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/me\/accounts/, () => { throw new TypeError(`network down for ${USER}`); });
+  await assert.rejects(e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: ch2.context, answer: { choice: 'p1' } }), (err) => !err.message.includes(USER));
+
+  // Mastodon: an avatar that is an object (not a string) is not returned.
+  reset();
+  const m = engine();
+  const ms = await m.connectStart({ platform: 'mastodon', redirectUri: redirect('mastodon') });
+  route(/POST https:\/\/social\.example\.org\/api\/v1\/apps/, () => json({ client_id: 'masto-client', client_secret: 'mastoClientSecretValue0123456789abcdef' }));
+  const redir = await m.connectStep({ platform: 'mastodon', redirectUri: redirect('mastodon'), context: ms.context, answer: { instance: 'social.example.org' } });
+  route(/POST https:\/\/social\.example\.org\/oauth\/token/, () => json({ access_token: 'fresh-token-0123456789', token_type: 'Bearer', scope: 'read write', created_at: 1 }));
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/verify_credentials/, () => json({ id: '1099', username: 'tester', display_name: 'Tester', avatar: { url: 'https://social.example.org/a.png?t=fresh-token-0123456789' } }));
+  const mdone = await m.connectStep({ platform: 'mastodon', redirectUri: redirect('mastodon'), context: redir.context, answer: { code: 'c', state: query(redir.step.url).state } });
+  assert.equal(mdone.step.kind, 'done');
+  assert.equal(mdone.step.account.picture, undefined);
+  assert.doesNotMatch(JSON.stringify(mdone.step.account), /fresh-token/);
 });
