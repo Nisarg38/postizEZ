@@ -28,6 +28,16 @@ export const remember = (values: unknown[]) => {
   if (store) add(store, values);
 };
 const quieted = () => quiet.getStore() || [];
+/** Calls in which a credential was issued that could not be read (too large an answer): their diagnostics are withheld. */
+const tainted = new WeakSet<string[]>();
+export const taint = () => {
+  const store = quiet.getStore();
+  if (store) tainted.add(store);
+};
+const isTainted = () => {
+  const store = quiet.getStore();
+  return !!store && tainted.has(store);
+};
 
 export class EngineError extends Error {
   constructor(public readonly code: EngineErrorCode, message: string) {
@@ -38,6 +48,7 @@ export class EngineError extends Error {
 
 /** Strips anything token-shaped from text that goes back to the caller. */
 export function redact(text: string): string {
+  if (isTainted()) return WITHHELD;
   // The call's app secrets first, before anything is cut short.
   return [...secrets(), ...quieted()].reduce((t, sec) => cut(t, sec), String(text))
     .replace(/(access_token|refresh_token|client_secret|oauth_token_secret|oauth_verifier|password|appPassword|code)=[^&\s"']+/gi, '$1=…')
@@ -64,21 +75,47 @@ function formsOf(secret: string): string[] {
   return [...forms];
 }
 
+const ENTITY: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+const chr = (n: number, m: string) => (Number.isInteger(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : m);
+
+/** One round of undoing escapes: \u, \x and \/ escapes, HTML character references, and %-runs read as UTF-8. */
+function unescapeOnce(v: string): string {
+  const x = v
+    .replace(/\\\\/g, '\\') // an escaped backslash (text that was JSON-encoded once more)
+    .replace(/\\u\{([0-9a-f]{1,6})\}/gi, (m, h) => chr(parseInt(h, 16), m))
+    .replace(/\\u([0-9a-f]{4})/gi, (m, h) => chr(parseInt(h, 16), m))
+    .replace(/\\x([0-9a-f]{2})/gi, (m, h) => chr(parseInt(h, 16), m))
+    .replace(/\\\//g, '/')
+    .replace(/&#x([0-9a-f]{1,6});?/gi, (m, h) => chr(parseInt(h, 16), m))
+    .replace(/&#(\d{1,7});?/g, (m, d) => chr(parseInt(d, 10), m))
+    .replace(/&(amp|lt|gt|quot|apos);/gi, (_, n) => ENTITY[n.toLowerCase()]);
+  return x.replace(/(?:%[0-9a-f]{2})+/gi, (run) => {
+    try {
+      return decodeURIComponent(run);
+    } catch {
+      return run.replace(/%([0-9a-f]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16)));
+    }
+  });
+}
+
 /**
- * The ways a value can appear in text: as written, with each %XX decoded on its own (a stray % elsewhere
- * cannot stop it; up to three rounds, for double encoding), '+' as a space, and \uXXXX or \/ escapes undone.
+ * The ways a value can appear in text: as written, and with escapes undone round after round until
+ * nothing changes (percent-encoding as UTF-8, double encoding, \uXXXX, HTML references, in any mix),
+ * also reading '+' as a space, and in Unicode compatibility form (NFKC).
  */
 function readings(v: string): string[] {
-  const out = new Set([v]);
-  let cur = v;
-  for (let i = 0; i < 3; i++) {
-    const next = cur.replace(/%([0-9a-f]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16)));
-    if (next === cur) break;
-    out.add(next);
-    cur = next;
+  const out = new Set<string>();
+  for (const start of [v, v.replace(/\+/g, ' ')]) {
+    let cur = start;
+    out.add(cur);
+    for (let i = 0; i < 8; i++) {
+      const next = unescapeOnce(cur);
+      if (next === cur) break;
+      out.add(next);
+      cur = next;
+    }
   }
-  for (const x of [...out]) out.add(x.replace(/\+/g, ' '));
-  for (const x of [...out]) out.add(x.replace(/\\u([0-9a-f]{4})/gi, (_, h) => String.fromCharCode(parseInt(h, 16))).replace(/\\\//g, '/'));
+  for (const x of [...out]) out.add(x.normalize('NFKC'));
   return [...out];
 }
 
@@ -123,7 +160,7 @@ export function clean<R>(r: R, secret: string, also: unknown[] = []): R {
   if (tokens && [secret, ...also, ...secrets()].some((s) => typeof s === 'string' && s.length > 0 && carries(tokens, s))) throw new EngineError('platform', 'the platform returned an unexpected token');
   const out = { ...o };
   const all = [secret, ...also, ...secrets(), ...quieted()].filter((x): x is string => typeof x === 'string' && x.length > 0);
-  const scrub = (t: string) => all.reduce((x, sec) => cut(x, sec), t);
+  const scrub = (t: string) => (isTainted() ? WITHHELD : all.reduce((x, sec) => cut(x, sec), t));
   for (const k of ['error', 'warning']) if (typeof out[k] === 'string') out[k] = scrub(out[k]);
   // Addresses and profile fields the platform sent back: an optional one carrying a known credential is
   // left out; a required one (a login address, a name or id) makes the call fail.

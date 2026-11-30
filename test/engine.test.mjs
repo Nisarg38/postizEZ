@@ -1580,9 +1580,11 @@ test('credentials in any percent-encoding never reach diagnostics, URLs or conne
   // A Bluesky publish error quoting the fresh session token fully percent-encoded.
   const JWT = 'fresh-session-jwt-0123456789abcdef';
   route(/POST https:\/\/bsky\.social\/xrpc\/com\.atproto\.server\.createSession/, () => json({ accessJwt: JWT, refreshJwt: 'refresh-jwt-0123456789abcdef', handle: 'me.bsky.social', did: 'did:plc:me', active: true }));
-  route(/POST https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.createRecord/, () => json({ error: 'InvalidRequest', message: `see https://pds.example/x?s=${pctAll(JWT, true)}` }, 400));
+  route(/POST https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.createRecord/, () => json({ error: `see https://pds.example/x?s=${pctAll(JWT, true)}`, message: `see ${pctAll(JWT)}` }, 400));
   const r = await engine().publish({ channel: bsky, post: { text: 'Hello sky' } });
   assert.ok(!readable(JSON.stringify(r), JWT), JSON.stringify(r));
+  assert.equal(r.status, 'failed', JSON.stringify(r));
+  assert.equal(r.code, 'bad_body', 'withholding the text keeps the classification');
 
   // A permalink with the token encoded in one parameter and a stray % in another.
   const tok = 'masto_access_token_0123';
@@ -1606,5 +1608,44 @@ test('credentials in any percent-encoding never reach diagnostics, URLs or conne
 
 test('X missing: a not-found entry with anything beyond the documented fields is not proof', async () => {
   route(/GET https:\/\/api\.x\.com\/2\/tweets\/111/, () => json({ errors: [{ type: 'https://api.twitter.com/2/problems/resource-not-found', resource_type: 'tweet', resource_id: '111', parameter: 'id', value: '111', title: 'Not Found Error', errors: [{ message: 'not authorized' }] }] }));
+  assert.equal((await engine().checkStatus({ channel: xch, externalId: '111' })).status, 'unknown');
+});
+
+test('UTF-8 and mixed escapes, oversized token answers, and classification on the original error', async () => {
+  // UTF-8 percent runs for a token with a non-ASCII character, in a Mastodon permalink.
+  const tok = 'masto_tökén_0123456789';
+  const ch = { ...masto, tokens: { ...masto.tokens, accessToken: tok } };
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/860/, () => json({ id: '860', url: `https://social.example.org/@t/860?k=${encodeURIComponent(tok).replace(/_/g, '%5F')}`, content: 'x', created_at: '2026-11-30T10:00:00Z', account: { id: '1099' } }));
+  assert.deepEqual(await engine().checkStatus({ channel: ch, externalId: '860' }), { status: 'live' });
+
+  // Percent signs written as \u0025 inside a Bluesky publish error that quotes the fresh token.
+  const JWT = 'fresh-session-jwt-0123456789abcdef';
+  route(/POST https:\/\/bsky\.social\/xrpc\/com\.atproto\.server\.createSession/, () => json({ accessJwt: JWT, refreshJwt: 'refresh-jwt-0123456789abcdef', handle: 'me.bsky.social', did: 'did:plc:me', active: true }));
+  route(/POST https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.createRecord/, () => json({ error: [...JWT].map((c) => '\\u0025' + c.charCodeAt(0).toString(16)).join('') }, 400));
+  const r1 = await engine().publish({ channel: bsky, post: { text: 'Hello sky' } });
+  assert.doesNotMatch(r1.error || '', /fresh-session/);
+  assert.ok(!(r1.error || '').includes('\\u0025'), r1.error);
+
+  // A session answer too large to read: the token it hands out may surface, so the call's diagnostics are withheld.
+  reset();
+  const BIG = 'big-session-jwt-0123456789abcdef';
+  route(/POST https:\/\/bsky\.social\/xrpc\/com\.atproto\.server\.createSession/, () => json({ accessJwt: BIG, refreshJwt: 'r'.repeat(20), handle: 'me.bsky.social', did: 'did:plc:me', active: true, pad: 'x'.repeat(70_000) }));
+  route(/POST https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.createRecord/, () => json({ error: `rejected ${BIG}` }, 400));
+  const r2 = await engine().publish({ channel: bsky, post: { text: 'Hello sky' } });
+  assert.equal(r2.status, 'failed');
+  assert.doesNotMatch(JSON.stringify(r2), /big-session-jwt/);
+
+  // A rate-limited login is classified the same whether or not its text had to be withheld.
+  const ch2 = { ...bsky, tokens: { ...bsky.tokens, extra: { ...bsky.tokens.extra, appPassword: 'app-pw-0123456789' } } };
+  const limited = async (message) => {
+    reset();
+    route(/POST https:\/\/bsky\.social\/xrpc\/com\.atproto\.server\.createSession/, () => new Response(JSON.stringify({ error: 'RateLimitExceeded', message }), { status: 429, headers: { 'content-type': 'application/json' } }));
+    const r = await engine().publish({ channel: ch2, post: { text: 'Hello sky' } });
+    return [r.status, r.code, r.reason];
+  };
+  assert.deepEqual(await limited(`Too many requests for ${encodeURIComponent('app-pw-0123456789')}`), await limited('Too many requests'));
+
+  // X: a not-found entry whose title or detail is not the documented one is not proof.
+  route(/GET https:\/\/api\.x\.com\/2\/tweets\/111/, () => json({ errors: [{ type: 'https://api.twitter.com/2/problems/resource-not-found', resource_type: 'tweet', resource_id: '111', parameter: 'id', value: '111', title: 'Forbidden', detail: { status: 403 } }] }));
   assert.equal((await engine().checkStatus({ channel: xch, externalId: '111' })).status, 'unknown');
 });

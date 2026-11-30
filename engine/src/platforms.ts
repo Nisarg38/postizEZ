@@ -6,7 +6,7 @@ import { MastodonCustomProvider } from '@gitroom/nestjs-libraries/integrations/s
 import { LinkedinProvider } from '@gitroom/nestjs-libraries/integrations/social/linkedin.provider';
 import { configured, provider, registerAppKeys, registerProviders, type SocialProvider } from '../../src/platforms';
 import type { PublishAccount } from '../../src/platforms/publish';
-import { EngineError, remember } from './errors';
+import { EngineError, remember, taint } from './errors';
 import type { ChannelRef, Platform } from './types';
 
 registerProviders({
@@ -249,10 +249,15 @@ async function rememberIssued(u: URL, res: Response) {
       const { done, value } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > 65_536) return;
+      if (size > 65_536) {
+        // Too large to read: a credential it may hold cannot be cut out, so the call's diagnostics are withheld.
+        if (res.ok) taint();
+        return;
+      }
       chunks.push(value);
     }
   } catch {
+    if (res.ok) taint(); // unreadable: as above
     return;
   } finally {
     reader.cancel().catch(() => {});
@@ -261,6 +266,7 @@ async function rememberIssued(u: URL, res: Response) {
   try {
     body = JSON.parse(new TextDecoder().decode(Buffer.concat(chunks)));
   } catch {
+    if (res.ok) taint(); // declared JSON, yet unreadable: as above
     return;
   }
   if (body && typeof body === 'object') remember([body.access_token, body.refresh_token, body.id_token, body.accessJwt, body.refreshJwt]);

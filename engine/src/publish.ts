@@ -142,12 +142,14 @@ const published = (postId: string, url: string | undefined, warning?: string): P
  *   anything else: failed if nothing publishing was sent, else unclear
  */
 export function classify(platform: string, err: any, sent: Sent): PublishResult {
-  const text = redact(errText(err));
+  // Judged on the platform's own words; only the redacted text is returned.
+  const raw = errText(err);
+  const text = redact(raw);
   if (err instanceof EngineError) return { status: 'failed', error: err.message, code: 'invalid' };
   if (err instanceof PublishedWithError) return published(err.releaseId, err.releaseURL, text);
-  if (/may (have )?already (been )?publish|may already be live|check your (account|page) before posting again/i.test(text)) return { status: 'unclear', error: text };
+  if (/may (have )?already (been )?publish|may already be live|check your (account|page) before posting again/i.test(raw)) return { status: 'unclear', error: text };
   // Postiz: Instagram sometimes answers media_publish with 2207051 and publishes anyway.
-  if (platform === 'instagram' && /2207051|Instagram blocked your request/.test(text)) return { status: 'unclear', error: text };
+  if (platform === 'instagram' && /2207051|Instagram blocked your request/.test(raw)) return { status: 'unclear', error: text };
   if (err instanceof HeldBack) {
     // A write was refused and the provider wanted to send another (a retry or a fallback). Being refused, the
     // first did not post, but Postiz retries only answers it is unsure of: the post may be live.
@@ -157,7 +159,7 @@ export function classify(platform: string, err: any, sent: Sent): PublishResult 
   if (err instanceof RateLimited || sent.limited > 0) return { status: 'retry', reason: 'rate_limit', retryAfterMs: sent.retryAfterMs ?? RATE_LIMIT_AFTER_MS };
   if (err instanceof RefreshToken) return { status: 'failed', error: text || `${platform} rejected the token`, code: 'refresh_token' };
   if (err instanceof Disconnect) return { status: 'failed', error: text || `${platform} disconnected this channel`, code: 'disconnected' };
-  if (rateLimited(err, text)) return { status: 'retry', reason: 'rate_limit', retryAfterMs: RATE_LIMIT_AFTER_MS };
+  if (rateLimited(err, raw)) return { status: 'retry', reason: 'rate_limit', retryAfterMs: RATE_LIMIT_AFTER_MS };
   if (transient(err)) return sent.publishWrites === 0 ? { status: 'retry', reason: 'network' } : { status: 'unclear', error: text };
   if (err instanceof BadBody) return { status: 'failed', error: text, code: 'bad_body' };
   if (sent.publishWrites === 0) return { status: 'failed', error: text };
