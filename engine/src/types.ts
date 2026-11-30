@@ -125,8 +125,8 @@ export interface Engine {
    * After an unclear failure: is the post live on the platform? Read-only. `app` (added).
    * `post` (added): the post as it was passed to publish (its text is used when `text` is left
    * out). By text the answer is live or unknown, never missing, and only a standalone text post
-   * (no media, link card, reply, quote or poll) is ever confirmed; X and Facebook need `post` to
-   * show that (not an X article or a Facebook story). `missing` comes only from X by externalId.
+   * (no media, link card, reply, quote or poll) is ever confirmed, and only with `post` showing
+   * that (not an X article or a Facebook story). `missing` comes only from X by externalId.
    * See docs/engine.md#checking-a-post.
    */
   checkStatus(req: { channel: ChannelRef; externalId?: string; text?: string; since?: number; post?: EnginePost; app?: AppCredentials }): Promise<StatusResult>;

@@ -311,8 +311,9 @@ function textOnly(platform: string, post: EnginePost | undefined): boolean {
   const media = Array.isArray(post?.media) ? post!.media : [];
   if (post?.media !== undefined && !Array.isArray(post.media)) return false;
   if (media.length) return false;
-  if (platform === 'mastodon' || platform === 'bluesky') return true;
+  // Without the post, a caption match could be a text post standing in for a media publish.
   if (!post) return false;
+  if (platform === 'mastodon' || platform === 'bluesky') return true;
   const settings = withDefaults(platform, isObj(post.settings) ? post.settings : {}) || {};
   if (platform === 'x') return settings.post_type !== 'article';
   if (platform === 'facebook') return settings.post_type !== 'story' && !settings.url;
@@ -411,7 +412,7 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
      * search never proves a post absent.
      */
     const decide = (items: Item[], covered: boolean): StatusResult => {
-      if (!coverable) return { status: 'unknown', error: `by text the engine can confirm only a standalone text post${a.platform === 'mastodon' || a.platform === 'bluesky' ? '' : ' (pass post)'}; check by externalId` };
+      if (!coverable) return { status: 'unknown', error: 'by text the engine can confirm only a standalone text post, given as post; check by externalId' };
       const inWindow = items.filter((i) => i.inWindow);
       const exact = inWindow.filter((i) => wants.includes(norm(i.text)));
       const near = inWindow.filter((i) => {
@@ -440,8 +441,8 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
         const statuses = list(proof(r));
         if (statuses.some((s) => !isObj(s) || !isStr(s.id) || !isTime(s.created_at) || typeof s.content !== 'string')) throw new Unknown(200);
         const more = statuses.length >= 40 || hasNextLink(r.headers.get('link') || '');
-        // A candidate is a standalone text status: not a reply, no media, no poll, no boost.
-        const plain = (st: any) => (st.in_reply_to_id === null || st.in_reply_to_id === undefined) && Array.isArray(st.media_attachments) && st.media_attachments.length === 0 && !st.poll && !st.reblog;
+        // A candidate is a standalone text status: not a reply, no media, poll, boost, link card or quote.
+        const plain = (st: any) => (st.in_reply_to_id === null || st.in_reply_to_id === undefined) && Array.isArray(st.media_attachments) && st.media_attachments.length === 0 && !st.poll && !st.reblog && !st.card && !st.quote;
         return byTime(statuses.map((st) => ({ text: plain(st) ? st.content : '', at: st.created_at, id: st.id, url: isStr(st.url) ? st.url : undefined })), more);
       }
       case 'bluesky': {
