@@ -6,7 +6,8 @@ import { MastodonCustomProvider } from '@gitroom/nestjs-libraries/integrations/s
 import { LinkedinProvider } from '@gitroom/nestjs-libraries/integrations/social/linkedin.provider';
 import { configured, provider, registerAppKeys, registerProviders, type SocialProvider } from '../../src/platforms';
 import type { PublishAccount } from '../../src/platforms/publish';
-import { EngineError } from './errors';
+import { EngineError, remember, taint } from './errors';
+import type { Signal } from './reasons';
 import type { ChannelRef, Platform } from './types';
 
 registerProviders({
@@ -25,14 +26,15 @@ export const ENGINE_PLATFORMS: Platform[] = ['bluesky', 'mastodon', 'x', 'linked
 
 export function platformOf(value: unknown): Platform {
   if (typeof value !== 'string' || !(ENGINE_PLATFORMS as string[]).includes(value)) {
-    throw new EngineError('invalid', `unknown platform "${String(value).slice(0, 40)}" (have: ${ENGINE_PLATFORMS.join(', ')})`);
+    // The rejected value is not repeated: it could be anything the caller put there by mistake.
+    throw new EngineError('invalid', `unknown platform (have: ${ENGINE_PLATFORMS.join(', ')})`);
   }
   return value as Platform;
 }
 
-/** The provider for a platform, once its app keys are set. */
-export function providerFor(platform: Platform, env: Record<string, unknown>) {
-  if (!configured(platform, env)) throw new EngineError('not_configured', `${platform} has no app keys in this engine`);
+/** The provider for a platform, once its app keys are set (in the engine, or for this call: `app`). */
+export function providerFor(platform: Platform, env: Record<string, unknown>, app?: Readonly<Record<string, string>>) {
+  if (!app && !configured(platform, env)) throw new EngineError('not_configured', `${platform} has no app keys in this engine`);
   return provider(platform);
 }
 
@@ -106,7 +108,8 @@ export function blueskyService(value?: string): string | null {
 
 /** `limited`: publishing writes refused for rate limiting (seen here even when a client library wraps the error). */
 /** `refusedWrites`: publishing writes the platform answered with another 4xx. */
-export type Sent = { requests: number; publishWrites: number; okPublishWrites: number; doubtfulWrites: number; refusedWrites: number; limited: number; retryAfterMs?: number };
+/** `signal`: the last refusal the call saw (HTTP status, and the provider's structured error code), for reason codes. */
+export type Sent = { requests: number; publishWrites: number; okPublishWrites: number; doubtfulWrites: number; refusedWrites: number; limited: number; retryAfterMs?: number; signal?: Signal };
 const sent = new AsyncLocalStorage<Sent>();
 
 export const newSent = (): Sent => ({ requests: 0, publishWrites: 0, okPublishWrites: 0, doubtfulWrites: 0, refusedWrites: 0, limited: 0 });
@@ -118,7 +121,12 @@ export const diffSent = (now: Sent, before: Sent): Sent => ({
   refusedWrites: now.refusedWrites - before.refusedWrites,
   limited: now.limited - before.limited,
   retryAfterMs: now.retryAfterMs,
+  // Only a refusal this step saw: an earlier step's is not this step's reason.
+  signal: now.signal !== before.signal ? now.signal : undefined,
 });
+
+/** The current call's last refusal, if it saw one. */
+export const lastSignal = (): Signal | undefined => sent.getStore()?.signal;
 
 export const tracked = <T>(fn: (s: Sent) => Promise<T>) => {
   const s = newSent();
@@ -217,12 +225,18 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     if (s && publishing) s.doubtfulWrites++;
     throw err;
   }
+  await rememberIssued(u, res);
+  // The structured code is read from 4xx answers only (status alone decides 3xx, 408 and 5xx), from the provider it belongs to.
+  const code = s && res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429 ? await providerCode(u, res) : {};
+  if (s && !res.ok) s.signal = { status: res.status, ...code };
   if (s && publishing) {
     if (res.status >= 500 || res.status === 408 || (res.status >= 300 && res.status < 400)) {
       s.doubtfulWrites++;
       throw new Ambiguous(res.status);
     }
-    if (res.status === 429 || (res.status >= 400 && RATE_LIMIT_TEXT.test(await res.clone().text().catch(() => '')))) {
+    // Graph's rate-limit codes come with HTTP 400: a refusal like a 429.
+    const graphLimit = typeof code.code === 'number' && [4, 17, 32, 613].includes(code.code);
+    if (res.status === 429 || graphLimit || (res.status >= 400 && RATE_LIMIT_TEXT.test(await res.clone().text().catch(() => '')))) {
       s.limited++;
       s.retryAfterMs = retryAfter(res.headers.get('retry-after'));
       throw new RateLimited(res.status, s.retryAfterMs);
@@ -232,6 +246,84 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   }
   return res;
 };
+
+/**
+ * At most 64 KB of a copy of an answer, parsed as JSON, within 2 seconds. `ok` false when it is larger,
+ * slower, unreadable or not JSON. The provider still gets the whole body (it reads the original).
+ */
+async function readJson(res: Response, cap = 65_536): Promise<{ ok: boolean; body?: any }> {
+  if (!res.body) return { ok: true };
+  const reader = res.clone().body!.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const read = async (): Promise<boolean> => {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return true;
+      size += value.byteLength;
+      if (size > cap) return false;
+      chunks.push(value);
+    }
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const complete = await Promise.race([read(), new Promise<boolean>((ok) => (timer = setTimeout(() => ok(false), 2_000)))]);
+    if (!complete) return { ok: false };
+  } catch {
+    return { ok: false };
+  } finally {
+    clearTimeout(timer);
+    reader.cancel().catch(() => {});
+  }
+  try {
+    return { ok: true, body: JSON.parse(new TextDecoder().decode(Buffer.concat(chunks))) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/**
+ * Logins, session refreshes and token exchanges hand out new credentials mid-call (Postiz signs in to
+ * Bluesky on every post): they are remembered, whatever the media type, so that nothing the call
+ * returns carries them. An answer that cannot be read, or a credential that cannot be kept, marks the
+ * call: it then returns no platform ids, URLs or profile fields (see clean).
+ */
+async function rememberIssued(u: URL, res: Response) {
+  const last = u.pathname.split('/').pop() || '';
+  const graph = u.hostname === 'graph.facebook.com' || u.hostname === 'graph.instagram.com';
+  // Token endpoints only (not, say, a media file whose path happens to contain "session"):
+  // AT Protocol sessions and service auth, OAuth token exchanges; and Graph's Page listings, which
+  // carry each Page's token.
+  const issuing = /^com\.atproto\.server\.(createSession|refreshSession|getServiceAuth)$/.test(last) || /^(token|access_?token|accessToken)$/i.test(last) || /\/oauth\//i.test(u.pathname);
+  const pages = graph && last === 'accounts';
+  if (!issuing && !pages) return;
+  // Page listings run larger than token answers (a picture per Page): up to 1 MB.
+  const { ok, body } = await readJson(res, pages ? 1_048_576 : 65_536);
+  if (!ok) {
+    if (res.ok) taint();
+    return;
+  }
+  if (!body || typeof body !== 'object') return;
+  remember([body.access_token, body.refresh_token, body.id_token, body.accessJwt, body.refreshJwt, body.token]);
+  if (pages && Array.isArray(body.data)) remember(body.data.map((pg: any) => pg?.access_token));
+}
+
+/**
+ * A provider's structured error code, never its text: Graph's numeric `error.code` and `error_subcode`
+ * (Graph hosts only), or an AT Protocol error name (XRPC paths only).
+ */
+async function providerCode(u: URL, res: Response): Promise<{ code?: string | number; subcode?: number }> {
+  const graph = u.hostname === 'graph.facebook.com' || u.hostname === 'graph.instagram.com';
+  const xrpc = u.pathname.startsWith('/xrpc/');
+  if (!graph && !xrpc) return {};
+  const { body } = await readJson(res);
+  if (!body || typeof body !== 'object') return {};
+  if (graph && body.error && typeof body.error === 'object' && Number.isInteger(body.error.code)) {
+    return { code: body.error.code, ...(Number.isInteger(body.error.error_subcode) ? { subcode: body.error.error_subcode } : {}) };
+  }
+  if (xrpc && typeof body.error === 'string' && /^[A-Za-z]{1,64}$/.test(body.error)) return { code: body.error };
+  return {};
+}
 
 /**
  * Redirects, for every request the engine makes:
