@@ -454,9 +454,11 @@ test('checkStatus: by id, by text, and unknown', async () => {
   const now = new Date().toISOString(); // newest first, as Mastodon orders them
   route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses/, () => json([
     { id: '900', media_attachments: [], content: '<p>Something else</p>', created_at: now, url: 'u900' },
-    { id: '901', media_attachments: [], content: '<p>Hello &amp; welcome <a href="https://x.example">https://x.example</a></p>', created_at: now, url: 'u901' },
+    { id: '901', media_attachments: [], content: '<p>Hello &amp; welcome</p>', created_at: now, url: 'u901' },
   ]));
-  assert.deepEqual(await e.checkStatus({ channel: masto, text: 'Hello & welcome https://x.example', post: { text: 'Hello & welcome https://x.example' }, since: Date.now() - 60_000 }), { status: 'live', externalId: '901', url: 'u901' });
+  assert.deepEqual(await e.checkStatus({ channel: masto, text: 'Hello & welcome', post: { text: 'Hello & welcome' }, since: Date.now() - 60_000 }), { status: 'live', externalId: '901', url: 'u901' });
+  // Links change on the way (shortened, abbreviated): a post with one is never confirmed by text.
+  assert.equal((await e.checkStatus({ channel: masto, since: Date.now() - 60_000, post: { text: 'Hello & welcome https://x.example' } })).status, 'unknown');
   // No match is never proof: what a platform shows is not always the text that was sent.
   assert.equal((await e.checkStatus({ channel: masto, text: 'Never posted', post: { text: 'Never posted' }, since: Date.now() - 60_000 })).status, 'unknown');
 
@@ -1630,10 +1632,41 @@ test('connect Mastodon: a token-exchange error that echoes the client secret doe
   const SECRET_M = 'mastoClientSecretValue0123456789abcdef';
   route(/POST https:\/\/social\.example\.org\/api\/v1\/apps/, () => json({ client_id: 'masto-client', client_secret: SECRET_M }));
   const redir = await e.connectStep({ platform: 'mastodon', redirectUri: redirect('mastodon'), context: start.context, answer: { instance: 'social.example.org' } });
-  route(/POST https:\/\/social\.example\.org\/oauth\/token/, () => json({ error: 'invalid_client', error_description: `client secret ${SECRET_M} is wrong` }, 401));
-  route(/POST https:\/\/social\.example\.org\/oauth\/token/, () => new Response(`invalid client secret ${SECRET_M}`, { status: 401, headers: { 'content-type': 'text/plain' } }));
-  await assert.rejects(e.connectStep({ platform: 'mastodon', redirectUri: redirect('mastodon'), context: redir.context, answer: { code: 'c', state: query(redir.step.url).state } }), (err) => {
-    assert.ok(!String(err.message).includes(SECRET_M), err.message);
-    return true;
-  });
+  for (const reply of [() => json({ error: 'invalid_client', error_description: `client secret ${SECRET_M} is wrong` }, 401), () => new Response(`invalid client secret ${SECRET_M}`, { status: 401, headers: { 'content-type': 'text/plain' } })]) {
+    route(/POST https:\/\/social\.example\.org\/oauth\/token/, reply);
+    await assert.rejects(e.connectStep({ platform: 'mastodon', redirectUri: redirect('mastodon'), context: redir.context, answer: { code: 'c', state: query(redir.step.url).state } }), (err) => {
+      assert.ok(!String(err.message).includes(SECRET_M), err.message);
+      return true;
+    });
+  }
+  // A server handing the client secret back as the access token: refused, not returned.
+  route(/POST https:\/\/social\.example\.org\/oauth\/token/, () => json({ access_token: SECRET_M, token_type: 'Bearer', scope: 'read write', created_at: 1 }));
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/verify_credentials/, () => json({ id: '1099', username: 'tester', display_name: 'Tester', avatar: 'https://social.example.org/a.png' }));
+  await rejects(e.connectStep({ platform: 'mastodon', redirectUri: redirect('mastodon'), context: redir.context, answer: { code: 'c', state: query(redir.step.url).state } }), 'platform');
+});
+
+// ── Regressions from the eighth review ───────────────────────────────────────
+
+test('by text: links, rendering, the confirming window and X cards decide against live', async () => {
+  const masPage = (statuses) => route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses\?limit/, () => json(statuses.map((x) => ({ media_attachments: [], ...x }))));
+  // A recent post with an old link is not the post with a new one (nor one without).
+  masPage([{ id: '80', content: '<p>Read the update <a href="https://old.example">old.example</a></p>', created_at: new Date().toISOString() }]);
+  assert.equal((await engine().checkStatus({ channel: masto, since: since(), post: { text: 'Read the update https://new.example' } })).status, 'unknown');
+  assert.equal((await engine().checkStatus({ channel: masto, since: since(), post: { text: 'Read the update' } })).status, 'unknown', 'a near match, not exact');
+  // Postiz sends <strong> as Unicode bold: a plain post with the same words is not it.
+  masPage([{ id: '81', content: '<p>Hello there</p>', created_at: new Date().toISOString() }]);
+  assert.equal((await engine().checkStatus({ channel: masto, since: since(), post: { text: '<p><strong>Hello</strong> there</p>' } })).status, 'unknown');
+  // An identical post from just before `since` (inside the clock slack) does not confirm a later attempt.
+  const t0 = Date.now() - 10 * 60_000;
+  masPage([{ id: '82', content: '<p>Same words</p>', created_at: new Date(t0 - 30_000).toISOString() }]);
+  assert.equal((await engine().checkStatus({ channel: masto, since: t0, post: { text: 'Same words' } })).status, 'unknown');
+  masPage([{ id: '83', content: '<p>Same words</p>', created_at: new Date(t0 + 30_000).toISOString() }]);
+  assert.deepEqual(await engine().checkStatus({ channel: masto, since: t0, post: { text: 'Same words' } }), { status: 'live', externalId: '83' });
+  // X: a card, an article or a long-post body is not a plain tweet.
+  for (const extra of [{ card_uri: 'card://1' }, { article: { title: 't' } }, { note_tweet: { text: 'Hello and more' } }]) {
+    route(/GET https:\/\/api\.x\.com\/2\/users\/42\/tweets/, () => json({ data: [{ id: '90', text: 'Hello', created_at: new Date().toISOString(), ...extra }], meta: { result_count: 1 } }));
+    assert.equal((await engine().checkStatus({ channel: xch, since: since(), post: { text: 'Hello' } })).status, 'unknown', Object.keys(extra)[0]);
+  }
+  const fields = query(requests.filter((q) => /users\/42\/tweets/.test(q.url)).pop().url)['tweet.fields'];
+  for (const f of ['card_uri', 'article', 'note_tweet', 'attachments', 'referenced_tweets']) assert.ok(fields.split(',').includes(f), f);
 });

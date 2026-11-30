@@ -270,13 +270,12 @@ async function xGet(env: Env, token: string, path: string, query: Record<string,
   return get(url.href, { authorization: await xAuth(env, token, url) }, false);
 }
 
-/** Plain text, for comparing what was posted with what the platform shows (HTML for Mastodon, links shortened by X). */
+/** Plain text, for comparing what was sent with what the platform shows (HTML for Mastodon). Links are kept: posts with links are never confirmed by text. */
 const norm = (s: string) =>
   String(s || '')
     .replace(/<br\s*\/?>|<\/p>/gi, ' ')
     .replace(/<[^>]+>/g, '')
     .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'")
-    .replace(/https?:\/\/\S+/g, '')
     .replace(/\s+/g, ' ')
     .trim();
 
@@ -285,7 +284,8 @@ const instanceOf = (ch: ChannelRef) => JSON.parse(accountOf(ch).customInstanceDe
 /** Instagram channels hold Postiz's "<page token>___<user token>"; Graph calls take the page token. */
 const graphToken = (ch: ChannelRef) => (ch.platform === 'instagram' ? ch.tokens.accessToken.split('___')[0] : ch.tokens.accessToken);
 
-type Item = { text: string; id: string; url?: string; inWindow: boolean };
+/** `inWindow`: since `since` less clock slack (counts for ambiguity); `confirm`: at or after `since` (may confirm). */
+type Item = { text: string; id: string; url?: string; inWindow: boolean; confirm: boolean };
 
 /** The text as Postiz renders it for this platform before sending (HTML to plain or styled text). */
 function rendered(platform: string, text: string, post?: EnginePost): string {
@@ -394,14 +394,20 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
     }
     if ((text === undefined || text === null) && post && typeof post === 'object' && typeof post.text === 'string') text = post.text;
     if (typeof text !== 'string' || !text.trim()) return { status: 'unknown', error: 'pass externalId, or text (and since) to look for the post' };
-    const coverable = textOnly(a.platform, post);
-    // What was sent is Postiz's rendering of the text (e.g. <strong> as Unicode bold); match on both.
-    const wants = [...new Set([norm(text), norm(rendered(a.platform, text, post))].filter(Boolean))];
-    const loose = [...new Set(wants.map(fold).filter(Boolean))];
+    // Links change on the way (X shortens them, Mastodon abbreviates them), so a post with one is never confirmed by text.
+    const sent = rendered(a.platform, text, post);
+    const coverable = textOnly(a.platform, post) && !/https?:\/\/|www\./i.test(text + ' ' + sent);
+    // An exact match is to what Postiz sent (e.g. <strong> as Unicode bold); the given text counts only for near matches.
+    const wants = [norm(sent)].filter(Boolean);
+    const loose = [...new Set([norm(text), norm(sent)].map(fold).filter(Boolean))];
     const now = Date.now();
     const sinceMs = Number(since);
     // The window: since (no later than now, no earlier than the engine searches), less clock slack.
-    const from = Math.min(Math.max(Number.isFinite(sinceMs) ? sinceMs : 0, now - MAX_SEARCH_MS), now) - SLACK_MS;
+    const start = Math.min(Math.max(Number.isFinite(sinceMs) ? sinceMs : 0, now - MAX_SEARCH_MS), now);
+    const from = start - SLACK_MS;
+    // A confirming post must be from `since` on; a caller clock ahead of the platform's gets the slack, capped at now.
+    const strict = Math.min(start, now - SLACK_MS);
+    const confirmAt = (t: string) => Date.parse(t) >= strict;
     if (!wants.length || !loose.length) return { status: 'unknown', error: 'the text has nothing to match on besides links' };
     const at = (t: string) => Date.parse(t) >= from;
     /**
@@ -414,7 +420,7 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
     const decide = (items: Item[], covered: boolean): StatusResult => {
       if (!coverable) return { status: 'unknown', error: 'by text the engine can confirm only a standalone text post, given as post; check by externalId' };
       const inWindow = items.filter((i) => i.inWindow);
-      const exact = inWindow.filter((i) => wants.includes(norm(i.text)));
+      const exact = inWindow.filter((i) => i.confirm && wants.includes(norm(i.text)));
       const near = inWindow.filter((i) => {
         const f = fold(norm(i.text));
         return !!f && loose.some((w) => f === w || f.includes(w) || w.includes(f));
@@ -428,7 +434,7 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
     /** Newest first, as the API orders them: covered when there is no next page, or the last post is older than the window. */
     const byTime = (raw: { text: string; at: string; id: string; url?: string }[], more: boolean): StatusResult => {
       for (let i = 1; i < raw.length; i++) if (Date.parse(raw[i].at) > Date.parse(raw[i - 1].at)) throw new Unknown(200);
-      const items = raw.map((r) => ({ text: r.text, id: r.id, url: r.url, inWindow: at(r.at) }));
+      const items = raw.map((r) => ({ text: r.text, id: r.id, url: r.url, inWindow: at(r.at), confirm: confirmAt(r.at) }));
       return decide(items, !more || (items.length > 0 && !items[items.length - 1].inWindow));
     };
     const field = (v: unknown) => (v === undefined || v === null ? '' : typeof v === 'string' ? v : null);
@@ -471,7 +477,7 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
             // In the window by createdAt, which the engine set when it published (keys only bound the scan).
             // A candidate is a standalone text post: no reply, no embed (images, video, link card, quote).
             const plain = rec.value.reply === undefined && rec.value.embed === undefined;
-            items.push({ text: plain ? rec.value.text : '', id: rec.uri, url: `https://bsky.app/profile/${did}/post/${rkey}`, inWindow: at(rec.value.createdAt) });
+            items.push({ text: plain ? rec.value.text : '', id: rec.uri, url: `https://bsky.app/profile/${did}/post/${rkey}`, inWindow: at(rec.value.createdAt), confirm: confirmAt(rec.value.createdAt) });
           }
           // The whole repository, or past the window by key: no other match can follow.
           if (!r.cursor || (prev !== undefined && prev < floor)) return decide(items, true);
@@ -494,7 +500,7 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
       case 'x': {
         // X's raw answer (not twitter-api-v2's paginator, which turns a missing `data` into an empty list).
         const r = proof(await xGet(env, token, `users/${encodeURIComponent(a.internalId)}/tweets`, {
-          start_time: new Date(from).toISOString(), max_results: '50', exclude: 'replies,retweets', 'tweet.fields': 'created_at,attachments,referenced_tweets',
+          start_time: new Date(from).toISOString(), max_results: '50', exclude: 'replies,retweets', 'tweet.fields': 'created_at,attachments,referenced_tweets,card_uri,article,note_tweet',
         }));
         if (!isObj(r) || !isObj(r.meta) || r.errors !== undefined || !Number.isInteger(r.meta.result_count)) throw new Unknown(200);
         if (r.meta.next_token !== undefined && !isStr(r.meta.next_token)) throw new Unknown(200);
@@ -504,8 +510,9 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
         if (tweets.length !== r.meta.result_count || tweets.some((t) => !isObj(t) || !isStr(t.id) || typeof t.text !== 'string' || !isTime(t.created_at))) throw new Unknown(200);
         // start_time keeps X to the window, so it is covered only without a next page.
         // A candidate is a standalone text tweet: no attachments (media, poll), no quote or reply.
-        const fits = (t: any) => t.attachments === undefined && t.referenced_tweets === undefined;
-        return decide(tweets.map((t) => ({ text: fits(t) ? t.text : '', id: t.id, url: `https://x.com/i/status/${t.id}`, inWindow: true })), !r.meta.next_token);
+        // A candidate is a standalone text tweet: no attachments (media, poll), quote, card, article or long-post body.
+        const fits = (t: any) => ['attachments', 'referenced_tweets', 'card_uri', 'article', 'note_tweet'].every((k) => t[k] === undefined);
+        return decide(tweets.map((t) => ({ text: fits(t) ? t.text : '', id: t.id, url: `https://x.com/i/status/${t.id}`, inWindow: true, confirm: confirmAt(t.created_at) })), !r.meta.next_token);
       }
       default:
         return { status: 'unknown', error: `${a.platform} posts can only be checked by externalId` };

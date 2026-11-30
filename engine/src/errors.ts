@@ -68,12 +68,12 @@ const carries = (v: unknown, secret: string): boolean =>
   typeof v === 'string' ? formsOf(secret).some((f) => v.includes(f)) : !!v && typeof v === 'object' && Object.values(v).some((x) => carries(x, secret));
 
 /** Cuts the secret out of a result's diagnostics (ids, URLs and sealed blobs untouched); refuses tokens that carry it. */
-export function clean<R>(r: R, secret: string): R {
+export function clean<R>(r: R, secret: string, also: unknown[] = []): R {
   if (!r || typeof r !== 'object') return r;
   const o: any = r;
   // Tokens are checked against the call's app secret and the engine's own (whether or not the call passed an app).
   const tokens = o.step?.tokens ?? (typeof o.accessToken === 'string' ? o : o.tokens);
-  if (tokens && [secret, ...secrets()].some((s) => !!s && carries(tokens, s))) throw new EngineError('platform', 'the platform returned an unexpected token');
+  if (tokens && [secret, ...also, ...secrets()].some((s) => typeof s === 'string' && s.length > 0 && carries(tokens, s))) throw new EngineError('platform', 'the platform returned an unexpected token');
   const out = { ...o };
   const all = [secret, ...secrets(), ...quieted()];
   const scrub = (t: string) => all.reduce((x, sec) => cut(x, sec), t);

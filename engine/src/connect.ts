@@ -116,7 +116,7 @@ export async function connectStep(env: Env, platformIn: unknown, redirectUri: st
   try {
     // The Mastodon app's client secret (registered during this connect, kept in the sealed context) is cut out of messages too.
     const client = (ctx as { client?: Client }).client;
-    return cleanResult(await withQuiet([client?.client_secret], () => withEnv(keys, () => stepWith(env, platform, redirectUri, base, providerFor(platform, env as any, keys), ctx, answerIn))), secret);
+    return cleanResult(await withQuiet([client?.client_secret], () => withEnv(keys, () => stepWith(env, platform, redirectUri, base, providerFor(platform, env as any, keys), ctx, answerIn))), secret, [client?.client_secret]);
   } catch (err: any) {
     if (err instanceof Error) err.message = cut(err.message, secret);
     throw err;
