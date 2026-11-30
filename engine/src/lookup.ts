@@ -32,7 +32,7 @@ class Unknown extends Error {
   }
 }
 
-type Answer = { status: number; body: any; json: boolean; hops: number; headers: Headers };
+type Answer = { status: number; body: any; json: boolean; hops: number };
 
 const isObj = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);
 const isStr = (v: unknown): v is string => typeof v === 'string' && v.length > 0;
@@ -68,13 +68,13 @@ async function get(url: string, headers: Record<string, string> = {}, follow = t
     } catch {
       body = undefined;
     }
-    return { status: res.status, body, json, hops, headers: res.headers };
+    return { status: res.status, body, json, hops };
   }
 }
 
 /** A 200 with a JSON object that is not an error envelope, or unknown. */
 const ok = (a: Answer): Record<string, any> => {
-  if (a.status !== 200 || !isObj(a.body) || 'error' in a.body || 'errors' in a.body) throw new Unknown(a.status);
+  if (a.status !== 200 || !a.json || !isObj(a.body) || 'error' in a.body || 'errors' in a.body) throw new Unknown(a.status);
   return a.body;
 };
 /**
@@ -161,9 +161,8 @@ async function xAuth(env: Env, token: string, url: URL): Promise<string> {
 }
 
 /** One signed GET to X's API, through the same strict path as every other lookup (status, media type, no redirect). */
-async function xGet(env: Env, token: string, path: string, query: Record<string, string> = {}): Promise<Answer> {
+async function xGet(env: Env, token: string, path: string): Promise<Answer> {
   const url = new URL(`${X_API}/${path}`);
-  for (const [k, v] of Object.entries(query)) url.searchParams.set(k, v);
   return get(url.href, { authorization: await xAuth(env, token, url) }, false);
 }
 
@@ -183,7 +182,8 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string)
         case 'x': {
           if (!/^\d{1,25}$/.test(id)) return { status: 'unknown', error: 'externalId is not an X post id' };
           const r = await xGet(env, token, `tweets/${id}`);
-          if (r.status === 200 && isObj(r.body) && isObj(r.body.data)) {
+          // Live: a direct JSON 200 with the tweet and nothing contradicting it (no errors alongside).
+          if (r.status === 200 && r.json && r.hops === 0 && isObj(r.body) && isObj(r.body.data) && !('errors' in r.body) && !('error' in r.body)) {
             if (r.body.data.id !== id) throw new Unknown(200);
             return live(`https://x.com/i/status/${id}`);
           }
@@ -199,7 +199,7 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string)
         case 'mastodon': {
           // Mastodon answers the same 404 for a deleted status and for one the token may not see (another
           // account's private status), and a status id does not say whose it is: by id, live or unknown.
-          const r = await get(`${instanceOf(ch)}/api/v1/statuses/${encodeURIComponent(id)}`, { authorization: `Bearer ${token}` });
+          const r = await get(`${instanceOf(ch)}/api/v1/statuses/${encodeURIComponent(id)}`, { authorization: `Bearer ${token}` }, false);
           const s = ok(r);
           if (s.id !== id) throw new Unknown(r.status);
           return live(s.url);
@@ -212,7 +212,8 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string)
           // getRecord's 400 RecordNotFound says the record is not on this PDS now. It does not say where an
           // unclear write went (an account can move between the publish and the check), so: live or unknown.
           const rec = ok(r);
-          if (rec.uri !== id || !isObj(rec.value)) throw new Unknown(r.status);
+          // A feed post: the record asked for, with the post's type, text and time.
+          if (rec.uri !== id || !isObj(rec.value) || rec.value.$type !== 'app.bsky.feed.post' || typeof rec.value.text !== 'string' || !isStr(rec.value.createdAt)) throw new Unknown(r.status);
           return live(`https://bsky.app/profile/${a.internalId}/post/${m[2]}`);
         }
         // Meta and LinkedIn: their not-found errors also cover posts the token cannot read
@@ -222,7 +223,7 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string)
           // Live means published: a Page post must say is_published; a video or Reel (a bare id, assigned at
           // upload) must be published with its publishing phase complete, as the publish flow requires.
           const video = !id.includes('_');
-          const r = ok(await get(`${GRAPH}/${encodeURIComponent(id)}?fields=${video ? 'permalink_url,id,published,status' : 'permalink_url,id,is_published'}&access_token=${encodeURIComponent(token)}`));
+          const r = ok(await get(`${GRAPH}/${encodeURIComponent(id)}?fields=${video ? 'permalink_url,id,published,status' : 'permalink_url,id,is_published'}&access_token=${encodeURIComponent(token)}`, {}, false));
           if (r.id !== id || r.error) throw new Unknown(200);
           const phases = [r.status?.uploading_phase, r.status?.processing_phase, r.status?.publishing_phase];
           const failed = r.status?.video_status === 'error' || phases.some((ph: any) => ph?.status === 'error');
@@ -231,14 +232,14 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string)
           return live(r.permalink_url);
         }
         case 'instagram': {
-          const r = ok(await get(`${GRAPH}/${encodeURIComponent(id)}?fields=permalink,id&access_token=${encodeURIComponent(token)}`));
+          const r = ok(await get(`${GRAPH}/${encodeURIComponent(id)}?fields=permalink,id&access_token=${encodeURIComponent(token)}`, {}, false));
           if (r.id !== id || r.error) throw new Unknown(200);
           return live(r.permalink);
         }
         case 'linkedin': {
           const r = ok(await get(`https://api.linkedin.com/rest/posts/${encodeURIComponent(id)}`, {
             authorization: `Bearer ${token}`, 'LinkedIn-Version': LINKEDIN_VERSION, 'X-Restli-Protocol-Version': '2.0.0',
-          }));
+          }, false));
           if (r.id !== id) throw new Unknown(200);
           return live(`https://www.linkedin.com/feed/update/${id}`);
         }

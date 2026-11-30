@@ -175,7 +175,8 @@ export async function refreshToken(env: Env, channel: ChannelRef, keys?: Keys): 
       return await p.refreshToken(channel.tokens.refreshToken!);
     } catch (err) {
       if (err instanceof RefreshToken || err instanceof Disconnect) throw new EngineError('reconnect', `${a.platform} refused the refresh; reconnect the channel`);
-      throw new EngineError('platform', `${a.platform} refresh failed: ${errText(err)}`);
+      // Fixed text: the failure may come after the new token was issued, and the error could quote it.
+      throw new EngineError('platform', `${a.platform} refresh failed; try again later or reconnect the channel`);
     }
   });
   if (!fresh?.accessToken) throw new EngineError('reconnect', `${a.platform} tokens cannot be refreshed; reconnect the channel`);

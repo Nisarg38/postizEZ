@@ -447,7 +447,7 @@ test('checkStatus: by id, and unknown', async () => {
   plc();
   bskyLogin();
   route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.getRecord\?.*rkey=3kzz/, () => json({ error: 'RecordNotFound', message: 'Could not locate record' }, 400));
-  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.getRecord\?.*rkey=3kok/, () => json({ uri: 'at://did:plc:me/app.bsky.feed.post/3kok', value: { text: 'hi' } }));
+  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.getRecord\?.*rkey=3kok/, () => json(rec('3kok', 'hi')));
   // RecordNotFound says the record is not on this PDS now, not where an unclear write went: never proof.
   assert.deepEqual(await e.checkStatus({ channel: bsky, externalId: 'at://did:plc:me/app.bsky.feed.post/3kzz' }), { status: 'unknown', error: 'bluesky lookup failed (HTTP 400)' });
   assert.deepEqual(await e.checkStatus({ channel: bsky, externalId: 'at://did:plc:me/app.bsky.feed.post/3kok' }), { status: 'live', url: 'https://bsky.app/profile/did:plc:me/post/3kok' });
@@ -611,8 +611,11 @@ test('a Meta login with many pages still fits in the sealed context', async () =
 
 test('redirects: same-origin credentialed reads follow, media reads follow anywhere, writes never', async () => {
   route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/78/, () => new Response(null, { status: 301, headers: { location: '/api/v1/statuses/79' } }));
-  route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/79/, () => json({ id: '78', url: 'u79' }));
-  assert.deepEqual(await engine().checkStatus({ channel: masto, externalId: '78' }), { status: 'live', url: 'u79' });
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/79/, () => json({ id: '78', url: 'u79', favourites_count: 3, replies_count: 1 }));
+  // A status lookup never follows a redirect, even within the origin: unknown.
+  assert.deepEqual(await engine().checkStatus({ channel: masto, externalId: '78' }), { status: 'unknown', error: 'mastodon lookup failed (HTTP 301)' });
+  // Metrics (never a basis for live or missing) follow it within the origin.
+  assert.deepEqual(await engine().fetchMetrics({ channel: masto, externalIds: ['78'] }), { 78: { likes: 3, comments: 1 } });
 
   reset();
   route(/GET https:\/\/cdn\.example\.com\/a\.png/, () => new Response(null, { status: 302, headers: { location: 'https://files.example.net/a.png' } }));
@@ -740,14 +743,13 @@ test('lookups: an answer that is not the expected JSON is unknown, never missing
 // ── checkStatus: `missing` only with proof ───────────────────────────────────
 //
 // `missing` lets the caller post again, so it comes only from a single-post
-// endpoint's documented not-found answer (X by id). Everything else, including
-// any search by text, is `live` or `unknown`.
+// endpoint's documented not-found answer (X by id). `live` comes only from the
+// post's own id. Everything else, and any lookup without an id, is `unknown`.
 
 const fb = { platform: 'facebook', externalId: 'p1', tokens: { accessToken: 'page' } };
 const li = { platform: 'linkedin', externalId: 'abc', tokens: { accessToken: 't' } };
 const xch = { platform: 'x', externalId: '42', tokens: { accessToken: 'user-token:user-secret' } };
 const rec = (rkey, text, createdAt = new Date().toISOString()) => ({ uri: `at://did:plc:me/app.bsky.feed.post/${rkey}`, cid: CID, value: { $type: 'app.bsky.feed.post', text, createdAt } });
-const since = () => Date.now() - 60_000;
 
 test('lookups: ambiguous HTTP and provider errors are unknown, never missing', async () => {
   const unknown = async (req, why) => assert.equal((await engine().checkStatus(req)).status, 'unknown', why);
@@ -826,7 +828,7 @@ test('Bluesky lookups ask the PDS in the DID document, not the login server', as
   reset();
   const web = { ...bsky, externalId: 'did:web:me.example.com' };
   route(/GET https:\/\/me\.example\.com\/\.well-known\/did\.json/, () => json({ id: 'did:web:me.example.com', service: [{ id: '#atproto_pds', type: 'AtprotoPersonalDataServer', serviceEndpoint: 'https://pds.example.net' }] }));
-  route(/GET https:\/\/pds\.example\.net\/xrpc\/com\.atproto\.repo\.getRecord/, () => json({ uri: 'at://did:web:me.example.com/app.bsky.feed.post/3k', value: { text: 'x' } }));
+  route(/GET https:\/\/pds\.example\.net\/xrpc\/com\.atproto\.repo\.getRecord/, () => json({ uri: 'at://did:web:me.example.com/app.bsky.feed.post/3k', value: { $type: 'app.bsky.feed.post', text: 'x', createdAt: new Date().toISOString() } }));
   assert.equal((await engine().checkStatus({ channel: web, externalId: 'at://did:web:me.example.com/app.bsky.feed.post/3k' })).status, 'live');
 });
 
@@ -1111,7 +1113,7 @@ test('per-call app: diagnostics lose the secret (also encoded, also past 2000 ch
   const pub = await engine().publish({ channel: xch, post: { text: 'hi' }, app: APP_A });
   assert.equal(pub.status, 'published');
   assert.equal(pub.externalId, APP_A.clientSecret);
-  assert.ok(pub.url.endsWith(`/status/${APP_A.clientSecret}`), pub.url);
+  assert.equal(pub.url, undefined, 'a returned address carrying the secret is left out');
 
   const LI = { clientId: 'liClient01', clientSecret: 'liSecret==value12' };
   const e = engine();
@@ -1342,4 +1344,48 @@ test('a lookup without an id is unknown on every platform, even when an identica
     }
   }
   assert.equal(requests.length, 0, 'nothing is read: there is nothing a list could prove');
+});
+
+// ── Regressions from the final review rounds ─────────────────────────────────
+
+test('by id, live needs a direct JSON answer that is the post, with nothing contradicting it', async () => {
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/801/, () => new Response(JSON.stringify({ id: '801', url: 'u' }), { headers: { 'content-type': 'text/plain' } }));
+  assert.equal((await engine().checkStatus({ channel: masto, externalId: '801' })).status, 'unknown', 'not declared JSON');
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1_50\?/, () => new Response(null, { status: 302, headers: { location: '/v25.0/p1_51?fields=permalink_url,id,is_published' } }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1_51\?/, () => json({ id: 'p1_50', is_published: true }));
+  assert.equal((await engine().checkStatus({ channel: fb, externalId: 'p1_50' })).status, 'unknown', 'a same-origin redirect');
+  route(/GET https:\/\/api\.x\.com\/2\/tweets\/120/, () => json({ data: { id: '120', text: 'x' }, errors: [{ type: 'https://api.twitter.com/2/problems/resource-not-found', resource_id: '120' }] }));
+  assert.equal((await engine().checkStatus({ channel: xch, externalId: '120' })).status, 'unknown', 'X data alongside an error');
+  plc();
+  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.getRecord/, () => json({ uri: 'at://did:plc:me/app.bsky.feed.post/3kv', value: {} }));
+  assert.equal((await engine().checkStatus({ channel: bsky, externalId: 'at://did:plc:me/app.bsky.feed.post/3kv' })).status, 'unknown', 'a record that is not a feed post');
+});
+
+test('returned addresses and profile fields carrying a credential are left out or refused', async () => {
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/802/, () => json({ id: '802', url: 'https://social.example.org/@t/802?token=masto-access-token-1' }));
+  const ch = { ...masto, tokens: { ...masto.tokens, accessToken: 'masto-access-token-1' } };
+  assert.deepEqual(await engine().checkStatus({ channel: ch, externalId: '802' }), { status: 'live' });
+
+  // A Mastodon connect whose profile picture carries the app's client secret: the picture is left out.
+  const e = engine();
+  const start = await e.connectStart({ platform: 'mastodon', redirectUri: redirect('mastodon') });
+  const SECRET_M = 'mastoClientSecretValue0123456789abcdef';
+  route(/POST https:\/\/social\.example\.org\/api\/v1\/apps/, () => json({ client_id: 'masto-client', client_secret: SECRET_M }));
+  const redir = await e.connectStep({ platform: 'mastodon', redirectUri: redirect('mastodon'), context: start.context, answer: { instance: 'social.example.org' } });
+  route(/POST https:\/\/social\.example\.org\/oauth\/token/, () => json({ access_token: 'fresh-token-0123456789', token_type: 'Bearer', scope: 'read write', created_at: 1 }));
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/verify_credentials/, () => json({ id: '1099', username: 'tester', display_name: 'Tester', avatar: `https://social.example.org/a.png?k=${SECRET_M}` }));
+  const done = await e.connectStep({ platform: 'mastodon', redirectUri: redirect('mastodon'), context: redir.context, answer: { code: 'c', state: query(redir.step.url).state } });
+  assert.equal(done.step.kind, 'done');
+  assert.equal(done.step.account.picture, undefined);
+  assert.doesNotMatch(JSON.stringify(done), new RegExp(SECRET_M));
+});
+
+test('a refresh that fails after the exchange does not quote the new token', async () => {
+  route(/POST https:\/\/www\.linkedin\.com\/oauth\/v2\/accessToken/, () => json({ access_token: 'li-fresh-token-0123456789', expires_in: 3600 }));
+  route(/GET https:\/\/api\.linkedin\.com\/v2\/(userinfo|me)/, () => new Response('li-fresh-token-0123456789 is not JSON', { headers: { 'content-type': 'text/plain' } }));
+  await assert.rejects(engine().refreshToken({ channel: { ...li, tokens: { accessToken: 'old', refreshToken: 'rt' } } }), (err) => {
+    assert.equal(err.code, 'platform');
+    assert.ok(!err.message.includes('li-fresh'), err.message);
+    return true;
+  });
 });

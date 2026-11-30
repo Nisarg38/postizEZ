@@ -75,10 +75,34 @@ export function clean<R>(r: R, secret: string, also: unknown[] = []): R {
   const tokens = o.step?.tokens ?? (typeof o.accessToken === 'string' ? o : o.tokens);
   if (tokens && [secret, ...also, ...secrets()].some((s) => typeof s === 'string' && s.length > 0 && carries(tokens, s))) throw new EngineError('platform', 'the platform returned an unexpected token');
   const out = { ...o };
-  const all = [secret, ...secrets(), ...quieted()];
+  const all = [secret, ...also, ...secrets(), ...quieted()].filter((x): x is string => typeof x === 'string' && x.length > 0);
   const scrub = (t: string) => all.reduce((x, sec) => cut(x, sec), t);
   for (const k of ['error', 'warning']) if (typeof out[k] === 'string') out[k] = scrub(out[k]);
-  if (out.step && typeof out.step.error === 'string') out.step = { ...out.step, error: scrub(out.step.error) };
+  // Addresses and profile fields the platform sent back: an optional one carrying a known credential is
+  // left out; a required one (a login address, a name or id) makes the call fail.
+  const has = (v: unknown) => typeof v === 'string' && all.some((c) => carries(v, c));
+  const refuse = () => new EngineError('platform', 'the platform returned an unexpected value');
+  if (has(out.url)) delete out.url;
+  if (out.step && typeof out.step === 'object') {
+    const step = { ...out.step };
+    if (typeof step.error === 'string') step.error = scrub(step.error);
+    if (has(step.url)) throw refuse();
+    if (step.account && typeof step.account === 'object') {
+      const acc = { ...step.account };
+      for (const k of ['picture', 'username', 'instance']) if (has(acc[k])) delete acc[k];
+      if (has(acc.name) || has(acc.externalId)) throw refuse();
+      step.account = acc;
+    }
+    if (Array.isArray(step.options)) {
+      step.options = step.options.map((opt: any) => {
+        if (has(opt?.id) || has(opt?.label)) throw refuse();
+        if (!has(opt?.picture)) return opt;
+        const { picture: _, ...rest } = opt;
+        return rest;
+      });
+    }
+    out.step = step;
+  }
   return out;
 }
 
