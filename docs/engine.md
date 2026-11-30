@@ -172,7 +172,7 @@ The keys must have the platform's shape, because Postiz puts some of them into U
 
 ### Reasons
 
-`failed`, `unclear` and a `published` with a `warning` carry a `reason`, and so does an `EngineError` with code `platform` (and `reconnect`). The engine assigns it from structured signals only: the exception class a provider throws (`RefreshToken`, `Disconnect`), a provider's own error code (Graph's numeric `error.code`, an AT Protocol error name such as `RateLimitExceeded`), and the HTTP status. It is never taken from a platform's text; with no structured signal it is `unknown`.
+When the platform refused or failed, `failed`, `unclear`, a `published` with a `warning`, and an `EngineError` (`platform`, `reconnect`) carry a `reason`; a request the engine refuses itself (`invalid`) does not. The engine assigns it from structured signals only: the exception class a provider throws (`RefreshToken`, `Disconnect`), a provider's own error code (Graph's numeric `error.code`, read from Graph hosts only; an AT Protocol error name such as `RateLimitExceeded`, read from XRPC paths only), and the HTTP status of a refusal in that step. It is never taken from a platform's text; with no structured signal it is `unknown`.
 
 | `reason` | From |
 |---|---|
@@ -189,7 +189,7 @@ The keys must have the platform's shape, because Postiz puts some of them into U
 | `too_long` | reserved: no platform reports it in a structured way today |
 | `unknown` | anything else |
 
-`retry` keeps its own `reason` (`rate_limit` or `network`).
+`retry` keeps its own `reason` (`rate_limit` or `network`). Graph's rate-limit codes (4, 17, 32, 613) on a publishing request count as a rate limit, like HTTP 429, so they give `retry`.
 
 ### Errors
 

@@ -1727,3 +1727,43 @@ test('a call handed a credential it cannot inspect answers unclear, never publis
   const r = await engine().publish({ channel: bsky, post: { text: 'Hello sky' } });
   assert.deepEqual(r, { status: 'unclear', error: 'the platform handed out a credential the engine could not inspect; check the post by hand', reason: 'unknown' });
 });
+
+test('credential capture: any media type; refresh token types; no echoed platform; metrics keys; structured rate limits; signals per provider', async () => {
+  // Meta's short-lived token served as text/javascript is still captured: a page picture carrying it is left out.
+  const SHORT = 'short-lived-user-token-0123456789';
+  const e = engine();
+  const st = await e.connectStart({ platform: 'facebook', redirectUri: redirect('facebook') });
+  const q = query(st.step.url);
+  metaLogin(q.scope);
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/oauth\/access_token\?client_id/, () => new Response(JSON.stringify({ access_token: SHORT }), { headers: { 'content-type': 'text/javascript; charset=UTF-8' } }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/me\/accounts/, () => json({ data: [{ id: 'p1', name: 'Page One', access_token: 'page-token-abcdefghijkl', picture: { data: { url: `https://fb.example.com/p.jpg?t=${SHORT}` } } }] }));
+  const choose = await e.connectStep({ platform: 'facebook', redirectUri: redirect('facebook'), context: st.context, answer: { code: 'c', state: q.state } });
+  assert.deepEqual(choose.step.options, [{ id: 'p1', label: 'Page One' }]);
+
+  // Refresh: a non-string access token, or the old refresh token handed back as the access token, is refused.
+  reset();
+  route(/GET https:\/\/api\.linkedin\.com\/v2\/(userinfo|me)/, () => json({ sub: 's', name: 'n', vanityName: 'v' }));
+  route(/POST https:\/\/www\.linkedin\.com\/oauth\/v2\/accessToken/, () => json({ access_token: { v: 'x' }, expires_in: 3600 }));
+  await assert.rejects(engine().refreshToken({ channel: { ...li, tokens: { accessToken: 'old', refreshToken: 'rt-0123456789abc' } } }));
+  route(/POST https:\/\/www\.linkedin\.com\/oauth\/v2\/accessToken/, () => json({ access_token: 'rt-0123456789abc', expires_in: 3600 }));
+  await rejects(engine().refreshToken({ channel: { ...li, tokens: { accessToken: 'old', refreshToken: 'rt-0123456789abc' } } }), 'platform');
+
+  // An unknown platform is not repeated back.
+  await assert.rejects(engine().connectStart({ platform: 'secret-value-0123456789', redirectUri: redirect('x') }), (err) => !err.message.includes('secret-value'));
+
+  // Metrics: only the ids asked for.
+  reset();
+  route(/GET https:\/\/api\.(twitter|x)\.com\/2\/tweets\?/, () => json({ data: [{ id: '114', public_metrics: { like_count: 1, reply_count: 0 } }, { id: 'user-token-echoed', public_metrics: { like_count: 1, reply_count: 0 } }] }));
+  assert.deepEqual(await engine().fetchMetrics({ channel: xch, externalIds: ['114'] }), { 114: { likes: 1, comments: 0 } });
+
+  // Graph's rate-limit codes come with HTTP 400: the publish is a retry.
+  reset();
+  route(/POST https:\/\/graph\.facebook\.com\/v[\d.]+\/p1\/feed/, () => json({ error: { message: 'Limite atteinte', code: 4 } }, 400));
+  const limited = await engine().publish({ channel: fb, post: { text: 'hello' } });
+  assert.equal(limited.status, 'retry', JSON.stringify(limited));
+
+  // An AT Protocol error name counts only on an XRPC path: a Mastodon error string does not choose the reason.
+  reset();
+  route(/POST https:\/\/social\.example\.org\/api\/v1\/statuses/, () => json({ error: 'BlobTooLarge' }, 422));
+  assert.equal((await engine().publish({ channel: masto, post: { text: 'hello' } })).reason, 'unknown');
+});

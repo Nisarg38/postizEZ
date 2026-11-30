@@ -26,7 +26,8 @@ export const ENGINE_PLATFORMS: Platform[] = ['bluesky', 'mastodon', 'x', 'linked
 
 export function platformOf(value: unknown): Platform {
   if (typeof value !== 'string' || !(ENGINE_PLATFORMS as string[]).includes(value)) {
-    throw new EngineError('invalid', `unknown platform "${String(value).slice(0, 40)}" (have: ${ENGINE_PLATFORMS.join(', ')})`);
+    // The rejected value is not repeated: it could be anything the caller put there by mistake.
+    throw new EngineError('invalid', `unknown platform (have: ${ENGINE_PLATFORMS.join(', ')})`);
   }
   return value as Platform;
 }
@@ -120,7 +121,8 @@ export const diffSent = (now: Sent, before: Sent): Sent => ({
   refusedWrites: now.refusedWrites - before.refusedWrites,
   limited: now.limited - before.limited,
   retryAfterMs: now.retryAfterMs,
-  signal: now.signal,
+  // Only a refusal this step saw: an earlier step's is not this step's reason.
+  signal: now.signal !== before.signal ? now.signal : undefined,
 });
 
 /** The current call's last refusal, if it saw one. */
@@ -224,13 +226,17 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     throw err;
   }
   await rememberIssued(u, res);
-  if (s && !res.ok) s.signal = { status: res.status, ...(await providerCode(res)) };
+  // The structured code is read from 4xx answers only (status alone decides 3xx, 408 and 5xx), from the provider it belongs to.
+  const code = s && res.status >= 400 && res.status < 500 && res.status !== 408 ? await providerCode(u, res) : {};
+  if (s && !res.ok) s.signal = { status: res.status, ...code };
   if (s && publishing) {
     if (res.status >= 500 || res.status === 408 || (res.status >= 300 && res.status < 400)) {
       s.doubtfulWrites++;
       throw new Ambiguous(res.status);
     }
-    if (res.status === 429 || (res.status >= 400 && RATE_LIMIT_TEXT.test(await res.clone().text().catch(() => '')))) {
+    // Graph's rate-limit codes come with HTTP 400: a refusal like a 429.
+    const graphLimit = typeof code.code === 'number' && [4, 17, 32, 613].includes(code.code);
+    if (res.status === 429 || graphLimit || (res.status >= 400 && RATE_LIMIT_TEXT.test(await res.clone().text().catch(() => '')))) {
       s.limited++;
       s.retryAfterMs = retryAfter(res.headers.get('retry-after'));
       throw new RateLimited(res.status, s.retryAfterMs);
@@ -242,26 +248,31 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
 };
 
 /**
- * Logins, session refreshes and token exchanges hand out new credentials mid-call (Postiz signs in to
- * Bluesky on every post): they are remembered so that no message or field the call returns carries them.
+ * At most 64 KB of a copy of an answer, parsed as JSON, within 2 seconds. `ok` false when it is larger,
+ * slower, unreadable or not JSON. The provider still gets the whole body (it reads the original).
  */
-/** At most 64 KB of a copy of a JSON answer, parsed; null if it is larger, unreadable or not JSON. The provider still gets the whole body. */
 async function readJson(res: Response): Promise<{ ok: boolean; body?: any }> {
-  if (!/json/i.test(res.headers.get('content-type') || '') || !res.body) return { ok: true };
+  if (!res.body) return { ok: true };
   const reader = res.clone().body!.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
-  try {
+  const read = async (): Promise<boolean> => {
     for (;;) {
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done) return true;
       size += value.byteLength;
-      if (size > 65_536) return { ok: false };
+      if (size > 65_536) return false;
       chunks.push(value);
     }
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const complete = await Promise.race([read(), new Promise<boolean>((ok) => (timer = setTimeout(() => ok(false), 2_000)))]);
+    if (!complete) return { ok: false };
   } catch {
     return { ok: false };
   } finally {
+    clearTimeout(timer);
     reader.cancel().catch(() => {});
   }
   try {
@@ -271,11 +282,15 @@ async function readJson(res: Response): Promise<{ ok: boolean; body?: any }> {
   }
 }
 
+/**
+ * Logins, session refreshes and token exchanges hand out new credentials mid-call (Postiz signs in to
+ * Bluesky on every post): they are remembered, whatever the media type, so that nothing the call
+ * returns carries them. An answer that cannot be read, or a credential that cannot be kept, marks the
+ * call: it then returns no platform ids, URLs or profile fields (see clean).
+ */
 async function rememberIssued(u: URL, res: Response) {
   if (!/token|session|oauth|getServiceAuth/i.test(u.pathname)) return;
   const { ok, body } = await readJson(res);
-  // A credential answer too large or malformed to read: what it hands out cannot be checked, so the call
-  // cannot return platform ids or URLs (see clean).
   if (!ok) {
     if (res.ok) taint();
     return;
@@ -283,14 +298,20 @@ async function rememberIssued(u: URL, res: Response) {
   if (body && typeof body === 'object') remember([body.access_token, body.refresh_token, body.id_token, body.accessJwt, body.refreshJwt, body.token]);
 }
 
-/** A provider's structured error code: Graph's numeric `error.code` and `error_subcode`, or an AT Protocol error name. Never its text. */
-async function providerCode(res: Response): Promise<{ code?: string | number; subcode?: number }> {
+/**
+ * A provider's structured error code, never its text: Graph's numeric `error.code` and `error_subcode`
+ * (Graph hosts only), or an AT Protocol error name (XRPC paths only).
+ */
+async function providerCode(u: URL, res: Response): Promise<{ code?: string | number; subcode?: number }> {
+  const graph = u.hostname === 'graph.facebook.com' || u.hostname === 'graph.instagram.com';
+  const xrpc = u.pathname.startsWith('/xrpc/');
+  if (!graph && !xrpc) return {};
   const { body } = await readJson(res);
   if (!body || typeof body !== 'object') return {};
-  if (body.error && typeof body.error === 'object' && Number.isInteger(body.error.code)) {
+  if (graph && body.error && typeof body.error === 'object' && Number.isInteger(body.error.code)) {
     return { code: body.error.code, ...(Number.isInteger(body.error.error_subcode) ? { subcode: body.error.error_subcode } : {}) };
   }
-  if (typeof body.error === 'string' && /^[A-Za-z]{1,64}$/.test(body.error)) return { code: body.error };
+  if (xrpc && typeof body.error === 'string' && /^[A-Za-z]{1,64}$/.test(body.error)) return { code: body.error };
   return {};
 }
 

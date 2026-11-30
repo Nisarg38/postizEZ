@@ -293,7 +293,8 @@ export async function fetchMetrics(env: Env, ch: ChannelRef, ids: string[]): Pro
       const client = xClient(env, token);
       for (let i = 0; i < ids.length; i += 100) {
         const r = await client.v2.tweets(ids.slice(i, i + 100), { 'tweet.fields': ['public_metrics'] }).catch(() => null);
-        for (const t of r?.data || []) out[t.id] = { likes: n(t.public_metrics?.like_count), comments: n(t.public_metrics?.reply_count) };
+        // Only the ids asked for come back as keys (never one the platform made up).
+        for (const t of Array.isArray(r?.data) ? r.data : []) if (isObj(t) && ids.includes(t.id)) out[t.id] = { likes: n(t.public_metrics?.like_count), comments: n(t.public_metrics?.reply_count) };
       }
       return out;
     }
@@ -301,7 +302,7 @@ export async function fetchMetrics(env: Env, ch: ChannelRef, ids: string[]): Pro
       for (let i = 0; i < ids.length; i += 25) {
         const q = ids.slice(i, i + 25).map((u) => `uris=${encodeURIComponent(u)}`).join('&');
         const r = await get(`${BSKY_APPVIEW}/app.bsky.feed.getPosts?${q}`).then(ok).catch(() => null);
-        for (const p of Array.isArray(r?.posts) ? r.posts : []) if (isObj(p) && isStr(p.uri)) out[p.uri] = { likes: n(p.likeCount), comments: n(p.replyCount) };
+        for (const p of Array.isArray(r?.posts) ? r.posts : []) if (isObj(p) && ids.includes(p.uri)) out[p.uri] = { likes: n(p.likeCount), comments: n(p.replyCount) };
       }
       return out;
     }

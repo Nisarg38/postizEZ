@@ -7,11 +7,16 @@ import type { EngineErrorCode, Reason } from './types';
 
 /** The current call's channel credentials (tokens, app password), cut out of every message the call builds. */
 const quiet = new AsyncLocalStorage<string[]>();
-const keepable = (values: unknown[]) => values.filter((v): v is string => typeof v === 'string' && v.length >= 12 && v.length <= 8192);
+const keepable = (values: unknown[]) => values.filter((v): v is string => typeof v === 'string' && v.length >= 12);
 /** At most this many credentials per call (a call meets a handful); duplicates are kept once. */
 const MAX_QUIET = 64;
 const add = (store: string[], values: unknown[]) => {
-  for (const v of keepable(values)) if (store.length < MAX_QUIET && !store.includes(v)) store.push(v);
+  for (const v of keepable(values)) {
+    if (store.includes(v)) continue;
+    // A credential the list cannot hold (too long, or the list is full) cannot be checked: the call is marked.
+    if (v.length > 8192 || store.length >= MAX_QUIET) tainted.add(store);
+    else store.push(v);
+  }
 };
 /** One list per call: a nested scope adds to it, so values learned anywhere in the call are cut everywhere in it. */
 export const withQuiet = <T>(values: unknown[], fn: () => Promise<T>): Promise<T> => {
@@ -138,7 +143,7 @@ export function clean<R>(r: R, secret: string, also: unknown[] = []): R {
   const all = [secret, ...also, ...secrets(), ...quieted()].filter((x): x is string => typeof x === 'string' && x.length > 0);
   if (isTainted()) {
     if (out.status === 'published') return { status: 'unclear', error: 'the platform handed out a credential the engine could not inspect; check the post by hand', reason: 'unknown' } as any;
-    if (out.step?.kind === 'done') throw new EngineError('platform', 'the platform handed out a credential the engine could not inspect; start the connect again', 'unknown');
+    if (out.step?.kind === 'done' || out.step?.kind === 'choose') throw new EngineError('platform', 'the platform handed out a credential the engine could not inspect; start the connect again', 'unknown');
   }
   // Addresses and profile fields the platform sent back: an optional one carrying a known credential is
   // left out; a required one (a login address, a name or id) makes the call fail.
