@@ -1522,3 +1522,17 @@ test('connect Instagram: a selected account that comes back without its id is an
   route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/ig1\?fields=username/, () => json({ error: { message: 'permission denied', code: 10 } }, 400));
   await rejects(e.connectStep({ platform: 'instagram', redirectUri: redirect('instagram'), context: choose.context, answer: { choice: 'ig1' } }), 'platform');
 });
+
+test('a problem body is never proof, whatever its media type; no id is unknown for any request; +ld+json is JSON', async () => {
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/830/, () => json({ id: '830', status: 404, title: 'Not Found', detail: 'gone', content: 'x', created_at: '2026-11-30T10:00:00Z', account: { id: '1099' } }));
+  assert.equal((await engine().checkStatus({ channel: masto, externalId: '830' })).status, 'unknown');
+  for (const req of [{ channel: {} }, { channel: null }, {}, { channel: { platform: 'myspace' }, text: 'x' }]) {
+    assert.equal((await engine().checkStatus(req)).status, 'unknown', JSON.stringify(req));
+  }
+  assert.equal(requests.filter((q) => !/830/.test(q.url)).length, 0);
+  // did:web documents may be served as application/did+ld+json.
+  const web = { ...bsky, externalId: 'did:web:me.example.com' };
+  route(/GET https:\/\/me\.example\.com\/\.well-known\/did\.json/, () => new Response(JSON.stringify({ id: 'did:web:me.example.com', service: [{ id: '#atproto_pds', type: 'AtprotoPersonalDataServer', serviceEndpoint: 'https://pds.example.net' }] }), { headers: { 'content-type': 'application/did+ld+json' } }));
+  route(/GET https:\/\/pds\.example\.net\/xrpc\/com\.atproto\.repo\.getRecord/, () => json({ uri: 'at://did:web:me.example.com/app.bsky.feed.post/3k', value: { $type: 'app.bsky.feed.post', text: 'x', createdAt: new Date().toISOString() } }));
+  assert.equal((await engine().checkStatus({ channel: web, externalId: 'at://did:web:me.example.com/app.bsky.feed.post/3k' })).status, 'live');
+});

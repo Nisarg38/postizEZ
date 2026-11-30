@@ -32,13 +32,13 @@ class Unknown extends Error {
   }
 }
 
-const NO_ID = 'a post can be checked only by its externalId; without one, check it by hand';
+export const NO_ID = 'a post can be checked only by its externalId; without one, check it by hand';
 
 type Answer = { status: number; body: any; json: boolean; hops: number };
 
 const isObj = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);
 const isStr = (v: unknown): v is string => typeof v === 'string' && v.length > 0;
-const JSON_TYPE = /^application\/(?:[a-z0-9!#$&^_.-]+\+)?json[ \t]*(?:;|$)/i;
+const JSON_TYPE = /^application\/(?:[a-z0-9!#$&^_.+-]+\+)?json[ \t]*(?:;|$)/i;
 
 /**
  * One GET. Redirects are never followed by fetch: same-origin ones are
@@ -78,8 +78,11 @@ async function get(url: string, headers: Record<string, string> = {}, follow = t
 }
 
 /** A 200 with a JSON object that is not an error envelope, or unknown. */
+/** A body shaped like a problem document (RFC 9457: a numeric status, a title or detail), whatever its media type. */
+const problemLike = (b: Record<string, any>) => typeof b.status === 'number' || typeof b.title === 'string' || typeof b.detail === 'string';
+
 const ok = (a: Answer): Record<string, any> => {
-  if (a.status !== 200 || !a.json || !isObj(a.body) || 'error' in a.body || 'errors' in a.body) throw new Unknown(a.status);
+  if (a.status !== 200 || !a.json || !isObj(a.body) || 'error' in a.body || 'errors' in a.body || problemLike(a.body)) throw new Unknown(a.status);
   return a.body;
 };
 /**
@@ -88,7 +91,7 @@ const ok = (a: Answer): Record<string, any> => {
  */
 const proof = (a: Answer): any => {
   if (a.status !== 200 || !a.json || a.hops !== 0) throw new Unknown(a.status);
-  if (isObj(a.body) && ('error' in a.body || 'errors' in a.body)) throw new Unknown(a.status);
+  if (isObj(a.body) && ('error' in a.body || 'errors' in a.body || problemLike(a.body))) throw new Unknown(a.status);
   return a.body;
 };
 /** A list that must be there; anything else is unknown, never an empty list. */

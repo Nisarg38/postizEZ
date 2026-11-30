@@ -11,7 +11,7 @@ import { requireSecret } from './seal';
 import { ENGINE_PLATFORMS, accountOf, platformOf, providerFor } from './platforms';
 import { validatePost, withDefaults } from '../../src/platforms';
 import { connectStart, connectStep } from './connect';
-import { checkStatus, fetchMetrics } from './lookup';
+import { NO_ID, checkStatus, fetchMetrics } from './lookup';
 import { continuePublish, postOf, publish, refreshToken } from './publish';
 import type * as T from './types';
 
@@ -95,6 +95,8 @@ export class Engine extends WorkerEntrypoint<Env> implements T.Engine {
 
   checkStatus(r: { channel: T.ChannelRef; externalId?: string; text?: string; since?: number; app?: T.AppCredentials }): Promise<T.StatusResult> {
     return call('checkStatus', r?.channel?.platform, async () => {
+      // Without a post id the answer is unknown, whatever the rest of the request holds: nothing is read.
+      if (!r || typeof r !== 'object' || r.externalId === undefined || r.externalId === null || r.externalId === '') return { status: 'unknown', error: NO_ID } as T.StatusResult;
       const keys = keysOf(req(r).channel?.platform, r.app);
       return withEnv(keys, () => checkStatus(this.env, r.channel, r.externalId));
     }, (v) => v.status, r?.app, r?.channel);
