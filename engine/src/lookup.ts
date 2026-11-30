@@ -1,41 +1,28 @@
 // Read-only lookups that Postiz's providers don't have: is a post live (by its
-// id, or by its text since a time), and its likes and comments. Nothing here
-// can publish, and every lookup is a small, bounded number of requests.
+// id), and its likes and comments. Nothing here can publish, and every lookup is
+// one small, bounded set of requests.
 //
-// `missing` tells the caller the post is NOT live, and the caller may then post
-// again. So `missing` comes only from a single-post endpoint's documented
-// not-found answer, which only X has (its tweet ids are global; Mastodon, Meta,
-// LinkedIn and Bluesky not-found answers also cover posts that may exist or may
-// have been written elsewhere). A search by text can find a post (`live`), but
-// never proves one absent: what a platform shows is not always the text that
-// was sent (mentions, links, styling), so no match is `unknown`. Everything else
-// (errors, redirects, malformed or partial answers, ambiguous not-found errors)
-// is `unknown` too, with a fixed diagnostic (platform and HTTP status), never
-// the platform's own text.
+// A post is looked up only by its own id on the network. `live` means the
+// platform returned that post (published). `missing` tells the caller the post
+// is NOT live, and the caller may then post again, so it comes only from a
+// single-post endpoint's documented not-found answer, which only X has (its
+// tweet ids are global; Mastodon, Meta, LinkedIn and Bluesky not-found answers
+// also cover posts that may exist or may have been written elsewhere).
+// Everything else (errors, redirects, malformed or partial answers, ambiguous
+// not-found errors, and any lookup without an id) is `unknown`, with a fixed
+// diagnostic (platform and HTTP status), never the platform's own text.
 import { getPdsEndpoint, isValidDidDoc } from '@atproto/common-web';
 import { TwitterApi } from 'twitter-api-v2';
-import { provider, withDefaults } from '../../src/platforms';
-import { detailsOf } from '../../src/platforms/publish';
 import { scoped } from './appkeys';
 import { EngineError } from './errors';
 import { accountOf, publicHost } from './platforms';
-import type { ChannelRef, EnginePost, PostMetrics, StatusResult } from './types';
+import type { ChannelRef, PostMetrics, StatusResult } from './types';
 
 const GRAPH = 'https://graph.facebook.com/v25.0';
 const X_API = 'https://api.x.com/2';
 const BSKY_APPVIEW = 'https://public.api.bsky.app/xrpc';
 const PLC_DIRECTORY = 'https://plc.directory';
 const LINKEDIN_VERSION = '202601';
-/** How far back a search by text looks, at most. */
-const MAX_SEARCH_MS = 7 * 24 * 3600_000;
-/** Clock slack between the caller, the engine and the platform. */
-const SLACK_MS = 60_000;
-/** Bluesky: slack for the PDS clock, which sets a post's record key. */
-const BSKY_KEY_SLACK_MS = 60 * 60_000;
-/** Bluesky: a PDS whose clock (its Date header) is further off than this cannot prove coverage. */
-const BSKY_MAX_SKEW_MS = 10 * 60_000;
-/** Bluesky text search reads at most this many pages of the repository. */
-const BSKY_PAGES = 3;
 const MAX_HOPS = 3;
 
 /** The lookup cannot tell. Carries only the HTTP status, so nothing the platform said reaches the caller. */
@@ -49,15 +36,6 @@ type Answer = { status: number; body: any; json: boolean; hops: number; headers:
 
 const isObj = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);
 const isStr = (v: unknown): v is string => typeof v === 'string' && v.length > 0;
-/** An ISO 8601 date-time with a zone (Graph writes +0000) that is a real calendar time, not anything Date.parse accepts. */
-const isTime = (v: unknown) => {
-  const m = typeof v === 'string' ? /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d{1,9})?(Z|[+-](\d{2}):?(\d{2}))$/.exec(v) : null;
-  if (!m) return false;
-  const [y, mo, d, h, mi, se] = m.slice(1, 7).map(Number);
-  const days = new Date(Date.UTC(y, mo, 0)).getUTCDate();
-  const zone = m[8] === 'Z' || (Number(m[9]) <= 14 && Number(m[10]) < 60);
-  return mo >= 1 && mo <= 12 && d >= 1 && d <= days && h < 24 && mi < 60 && se < 60 && zone && Number.isFinite(Date.parse(v as string));
-};
 const JSON_TYPE = /^application\/(?:[a-z0-9!#$&^_.-]+\+)?json[ \t]*(?:;|$)/i;
 
 /**
@@ -113,75 +91,6 @@ const list = (v: unknown, status = 200): any[] => {
   if (!Array.isArray(v)) throw new Unknown(status);
   return v;
 };
-/** A documented not-found answer is trusted only as declared JSON, straight from the endpoint asked. */
-const notFound = (a: Answer, status: number) => a.status === status && a.json && a.hops === 0 && isObj(a.body);
-
-/**
- * RFC 8288 Link header, parsed structurally: each link's relation types,
- * lowercased. A header that does not parse is unknown (never "no next page").
- */
-export function linkRels(header: string): string[][] {
-  const s = header;
-  const out: string[][] = [];
-  let i = 0;
-  const ws = () => {
-    while (i < s.length && /[ \t]/.test(s[i])) i++;
-  };
-  const bad = () => new Unknown(200);
-  ws();
-  if (i === s.length) return out;
-  for (;;) {
-    ws();
-    if (s[i] !== '<') throw bad();
-    const end = s.indexOf('>', i);
-    if (end < 0) throw bad();
-    i = end + 1;
-    const rels: string[] = [];
-    for (;;) {
-      ws();
-      if (s[i] !== ';') break;
-      i++;
-      ws();
-      const name = /^[!#$%&'*+.^_`|~\w-]+/.exec(s.slice(i))?.[0];
-      if (!name) throw bad();
-      i += name.length;
-      ws();
-      let value = '';
-      if (s[i] === '=') {
-        i++;
-        ws();
-        if (s[i] === '"') {
-          i++;
-          for (; i < s.length && s[i] !== '"'; i++) {
-            if (s[i] === '\\') i++;
-            if (i < s.length) value += s[i];
-          }
-          if (s[i] !== '"') throw bad();
-          i++;
-        } else {
-          const tok = /^[!#$%&'*+.^_`|~\w\/:-]+/.exec(s.slice(i))?.[0];
-          if (!tok) throw bad();
-          value = tok;
-          i += tok.length;
-        }
-      }
-      if (name.toLowerCase() === 'rel') {
-        const these = value.toLowerCase().split(/[ \t]+/).filter(Boolean);
-        // rel needs a value: registered relation names, or URIs (RFC 8288 §2.1). Anything else does not parse.
-        if (!these.length || these.some((t) => !/^[a-z][a-z0-9.-]*$/.test(t) && !/^[a-z][a-z0-9+.-]*:[^\s,"]+$/.test(t))) throw bad();
-        rels.push(...these);
-      }
-    }
-    out.push(rels);
-    ws();
-    if (i === s.length) return out;
-    if (s[i] !== ',') throw bad();
-    i++;
-  }
-}
-
-/** Does a Link header have rel=next? Throws Unknown when it does not parse. */
-export const hasNextLink = (header: string) => linkRels(header).some((rels) => rels.includes('next'));
 
 /**
  * The account's own PDS, from its DID document: the server the Bluesky SDK
@@ -212,18 +121,6 @@ async function pdsOf(did: string): Promise<string> {
   }
   if (u.protocol !== 'https:' || u.username || u.password || u.port || u.search || u.hash || u.pathname !== '/' || publicHost(u.hostname) !== u.hostname) throw new Unknown(200);
   return u.origin;
-}
-
-const B32 = '234567abcdefghijklmnopqrstuvwxyz';
-/** The smallest record key (TID) a record written at `ms` can have. TIDs sort as text in time order. */
-export function tidFloor(ms: number): string {
-  let n = BigInt(Math.max(0, Math.floor(ms))) * 1000n << 10n;
-  let out = '';
-  for (let i = 0; i < 13; i++) {
-    out = B32[Number(n & 31n)] + out;
-    n >>= 5n;
-  }
-  return out;
 }
 
 /** For metrics (never a basis for `missing`): twitter-api-v2, signed with the call's app or the engine's. */
@@ -270,63 +167,15 @@ async function xGet(env: Env, token: string, path: string, query: Record<string,
   return get(url.href, { authorization: await xAuth(env, token, url) }, false);
 }
 
-/** Plain text, for comparing what was sent with what the platform shows (HTML for Mastodon). Links are kept: posts with links are never confirmed by text. */
-const norm = (s: string) =>
-  String(s || '')
-    .replace(/<br\s*\/?>|<\/p>/gi, ' ')
-    .replace(/<[^>]+>/g, '')
-    .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'")
-    .replace(/\s+/g, ' ')
-    .trim();
-
 const instanceOf = (ch: ChannelRef) => JSON.parse(accountOf(ch).customInstanceDetails!).instanceUrl as string;
 
 /** Instagram channels hold Postiz's "<page token>___<user token>"; Graph calls take the page token. */
 const graphToken = (ch: ChannelRef) => (ch.platform === 'instagram' ? ch.tokens.accessToken.split('___')[0] : ch.tokens.accessToken);
 
-/**
- * `inWindow`: since `since` less clock slack (any such post counts for ambiguity, eligible or not);
- * `confirm`: a standalone text post at or after `since` (only such a post may confirm).
- */
-type Item = { text: string; id: string; url?: string; inWindow: boolean; confirm: boolean };
-
-/** The text as Postiz renders it for this platform before sending (HTML to plain or styled text). */
-function rendered(platform: string, text: string, post?: EnginePost): string {
-  try {
-    const settings = withDefaults(platform, isObj(post?.settings) ? post!.settings : {}) || {};
-    return detailsOf({ id: 'lookup', text, media: [], settings } as any, provider(platform))[0].message;
-  } catch {
-    return text;
-  }
-}
-
-/** Looser form, for "near" matches: compatibility forms (Unicode bold and the like), case and anything but letters and digits removed. */
-const fold = (s: string) => s.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
-
-/**
- * A text search can confirm only a standalone text post: no media, no link
- * card, no thread or reply, and (on X, Facebook, Instagram) a `post` that says
- * so. Candidates are held to the same: a same-caption photo, video, reply or
- * quote is never taken for it. Everything else by text is unknown.
- */
-function textOnly(platform: string, post: EnginePost | undefined): boolean {
-  if (post !== undefined && (!post || typeof post !== 'object')) return false;
-  const media = Array.isArray(post?.media) ? post!.media : [];
-  if (post?.media !== undefined && !Array.isArray(post.media)) return false;
-  if (media.length) return false;
-  // Without the post, a caption match could be a text post standing in for a media publish.
-  if (!post) return false;
-  if (platform === 'mastodon' || platform === 'bluesky') return true;
-  const settings = withDefaults(platform, isObj(post.settings) ? post.settings : {}) || {};
-  if (platform === 'x') return settings.post_type !== 'article';
-  if (platform === 'facebook') return settings.post_type !== 'story' && !settings.url;
-  return false; // Instagram posts always carry media
-}
-
-export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string, text?: string, since?: number, post?: EnginePost): Promise<StatusResult> {
+export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string): Promise<StatusResult> {
   const a = accountOf(ch);
   const token = graphToken(ch);
-  const live = (url?: unknown, id?: string): StatusResult => ({ status: 'live', ...(id ? { externalId: id } : {}), ...(isStr(url) ? { url } : {}) });
+  const live = (url?: unknown): StatusResult => ({ status: 'live', ...(isStr(url) ? { url } : {}) });
   try {
     if (externalId !== undefined && externalId !== null && externalId !== '') {
       const id = String(externalId);
@@ -395,135 +244,9 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string,
         }
       }
     }
-    if ((text === undefined || text === null) && post && typeof post === 'object' && typeof post.text === 'string') text = post.text;
-    if (typeof text !== 'string' || !text.trim()) return { status: 'unknown', error: 'pass externalId, or text (and since) to look for the post' };
-    // Only plain text is confirmed: the post's own text, no markup Postiz or the platform would restyle (its
-    // rendering leaves it as it is), and no link (links change on the way: X shortens, Mastodon abbreviates).
-    const sent = rendered(a.platform, text, post);
-    const own = post && typeof post === 'object' && typeof post.text === 'string' ? post.text : undefined;
-    const plainText = own !== undefined && own === text && norm(sent) === norm(text) && !/<[a-z/!]/i.test(text) && !/https?:\/\/|www\./i.test(text);
-    const sinceGiven = Number.isFinite(Number(since)) && Number(since) > 0;
-    const coverable = textOnly(a.platform, post) && plainText && sinceGiven;
-    // An exact match is to what Postiz sent (e.g. <strong> as Unicode bold); the given text counts only for near matches.
-    const wants = [norm(sent)].filter(Boolean);
-    const loose = [...new Set([norm(text), norm(sent)].map(fold).filter(Boolean))];
-    const now = Date.now();
-    const sinceMs = Number(since);
-    // The window: since (no later than now, no earlier than the engine searches), less clock slack.
-    const start = Math.min(Math.max(Number.isFinite(sinceMs) ? sinceMs : 0, now - MAX_SEARCH_MS), now);
-    const from = start - SLACK_MS;
-    // A confirming post must be from `since` on (capped at now), never from the slack before it.
-    const confirmAt = (t: string) => Date.parse(t) >= start;
-    if (!wants.length || !loose.length) return { status: 'unknown', error: 'the text has nothing to match on besides links' };
-    const at = (t: string) => Date.parse(t) >= from;
-    /**
-     * Live only for exactly one exact match and no other near match, in a list
-     * that covers everything since `since` and is where this kind of post
-     * appears. A near match (case, Unicode styling, punctuation, either text
-     * containing the other) makes it unknown. No match is unknown too: a text
-     * search never proves a post absent.
-     */
-    const decide = (items: Item[], covered: boolean): StatusResult => {
-      if (!coverable) return { status: 'unknown', error: 'by text the engine can confirm only a standalone plain-text post without links, given as post, with since; check by externalId' };
-      const inWindow = items.filter((i) => i.inWindow);
-      const exact = inWindow.filter((i) => i.confirm && wants.includes(norm(i.text)));
-      const near = inWindow.filter((i) => {
-        const f = fold(norm(i.text));
-        return !!f && loose.some((w) => f === w || f.includes(w) || w.includes(f));
-      });
-      if (near.length > 1) return { status: 'unknown', error: `${near.length} posts match or nearly match this text; check by externalId` };
-      if (!covered) return { status: 'unknown', error: 'the platform returned only part of the posts since then; check by externalId' };
-      if (exact.length === 1 && near.length === 1) return live(exact[0].url, exact[0].id);
-      if (near.length) return { status: 'unknown', error: 'a post nearly matches this text; check by externalId' };
-      return { status: 'unknown', error: 'no post since then matches this text, but a search by text cannot prove a post is absent; check by externalId' };
-    };
-    /** Newest first, as the API orders them: covered when there is no next page, or the last post is older than the window. */
-    const byTime = (raw: { text: string; at: string; id: string; url?: string; plain: boolean }[], more: boolean): StatusResult => {
-      for (let i = 1; i < raw.length; i++) if (Date.parse(raw[i].at) > Date.parse(raw[i - 1].at)) throw new Unknown(200);
-      const items = raw.map((r) => ({ text: r.text, id: r.id, url: r.url, inWindow: at(r.at), confirm: r.plain && confirmAt(r.at) }));
-      return decide(items, !more || (items.length > 0 && !items[items.length - 1].inWindow));
-    };
-    const field = (v: unknown) => (v === undefined || v === null ? '' : typeof v === 'string' ? v : null);
-    /** Graph paging: absent, or an object whose `next`, if any, is a URL string. */
-    const paging = (p: unknown) => p === undefined || (isObj(p) && (p.next === undefined || isStr(p.next)));
-
-    switch (a.platform) {
-      case 'mastodon': {
-        const r = await get(`${instanceOf(ch)}/api/v1/accounts/${encodeURIComponent(a.internalId)}/statuses?limit=40&exclude_reblogs=true`, { authorization: `Bearer ${token}` }, false);
-        const statuses = list(proof(r));
-        if (statuses.some((s) => !isObj(s) || !isStr(s.id) || !isTime(s.created_at) || typeof s.content !== 'string')) throw new Unknown(200);
-        const more = statuses.length >= 40 || hasNextLink(r.headers.get('link') || '');
-        // A confirming candidate is a standalone public text status, as Postiz posts it: not a reply, no media, poll,
-        // boost, link card, quote or content warning.
-        const plain = (st: any) => (st.in_reply_to_id === null || st.in_reply_to_id === undefined) && Array.isArray(st.media_attachments) && st.media_attachments.length === 0 && !st.poll && !st.reblog && !st.card && !st.quote && st.visibility === 'public' && !st.spoiler_text;
-        return byTime(statuses.map((st) => ({ text: st.content, at: st.created_at, id: st.id, url: isStr(st.url) ? st.url : undefined, plain: plain(st) })), more);
-      }
-      case 'bluesky': {
-        // The account's own repository: only its own posts, and no AppView lag. It is ordered by
-        // record key, newest first. Postiz creates posts without a key, so the PDS gives each a TID
-        // of its clock at write time: no other match can follow once a page reaches a key older than
-        // the window (with an hour of slack, and the PDS clock checked against the engine's).
-        const did = a.internalId;
-        const pds = await pdsOf(did);
-        const floor = tidFloor(from - BSKY_KEY_SLACK_MS);
-        const items: Item[] = [];
-        let cursor: string | undefined;
-        let prev: string | undefined;
-        for (let page = 0; page < BSKY_PAGES; page++) {
-          const answer = await get(`${pds}/xrpc/com.atproto.repo.listRecords?repo=${encodeURIComponent(did)}&collection=app.bsky.feed.post&limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, {}, false);
-          const r = proof(answer);
-          // The PDS clock sets the keys: it must be close to the engine's (its Date header) for keys to bound the window.
-          const pdsNow = Date.parse(answer.headers.get('date') || '');
-          if (!Number.isFinite(pdsNow) || Math.abs(pdsNow - Date.now()) > BSKY_MAX_SKEW_MS) throw new Unknown(200);
-          if (!isObj(r) || (r.cursor !== undefined && !isStr(r.cursor)) || (r.cursor && r.cursor === cursor)) throw new Unknown(200);
-          for (const rec of list(r.records)) {
-            const rkey = isObj(rec) && typeof rec.uri === 'string' && rec.uri.startsWith(`at://${did}/app.bsky.feed.post/`) ? rec.uri.slice(`at://${did}/app.bsky.feed.post/`.length) : '';
-            if (!/^[\w~.:-]{1,512}$/.test(rkey) || !isObj(rec.value) || typeof rec.value.text !== 'string' || !isTime(rec.value.createdAt)) throw new Unknown(200);
-            if (prev !== undefined && !(rkey < prev)) throw new Unknown(200); // not in the documented order
-            prev = rkey;
-            // In the window by createdAt, which the engine set when it published (keys only bound the scan).
-            // A confirming candidate is a standalone text post: no reply, no embed (images, video, link card, quote), no facets (links, mentions, tags).
-            const plain = rec.value.reply === undefined && rec.value.embed === undefined && (rec.value.facets === undefined || (Array.isArray(rec.value.facets) && rec.value.facets.length === 0));
-            items.push({ text: rec.value.text, id: rec.uri, url: `https://bsky.app/profile/${did}/post/${rkey}`, inWindow: at(rec.value.createdAt), confirm: plain && confirmAt(rec.value.createdAt) });
-          }
-          // The whole repository, or past the window by key: no other match can follow.
-          if (!r.cursor || (prev !== undefined && prev < floor)) return decide(items, true);
-          cursor = r.cursor;
-        }
-        return decide(items, false);
-      }
-      case 'facebook': {
-        const r = proof(await get(`${GRAPH}/${encodeURIComponent(a.internalId)}/posts?fields=id,message,created_time,permalink_url,attachments{media_type}&since=${Math.floor(from / 1000)}&limit=50&access_token=${encodeURIComponent(token)}`, {}, false));
-        if (!isObj(r) || !paging(r.paging)) throw new Unknown(200);
-        const data = list(r.data);
-        if (data.some((p) => !isObj(p) || !isStr(p.id) || !isTime(p.created_time) || field(p.message) === null || (p.attachments !== undefined && !(isObj(p.attachments) && Array.isArray(p.attachments.data))))) throw new Unknown(200);
-        // A candidate must look like the post asked about: photos for a photo post, no photos for a text post.
-        // A candidate is a text post: no attachments at all.
-        const fits = (p: any) => p.attachments === undefined || p.attachments.data.length === 0;
-        return byTime(data.map((p) => ({ text: field(p.message)!, at: p.created_time, id: p.id, url: isStr(p.permalink_url) ? p.permalink_url : undefined, plain: fits(p) })), !!r.paging?.next);
-      }
-      case 'instagram':
-        return decide([], false); // every Instagram post carries media: never confirmed by text
-      case 'x': {
-        // X's raw answer (not twitter-api-v2's paginator, which turns a missing `data` into an empty list).
-        const r = proof(await xGet(env, token, `users/${encodeURIComponent(a.internalId)}/tweets`, {
-          start_time: new Date(from).toISOString(), max_results: '50', exclude: 'replies,retweets', 'tweet.fields': 'created_at,attachments,referenced_tweets,card_uri,article,note_tweet',
-        }));
-        if (!isObj(r) || !isObj(r.meta) || r.errors !== undefined || !Number.isInteger(r.meta.result_count)) throw new Unknown(200);
-        if (r.meta.next_token !== undefined && !isStr(r.meta.next_token)) throw new Unknown(200);
-        // No `data` is an empty window only when X says so: result_count 0 and no next page.
-        if (r.data === undefined && (r.meta.result_count !== 0 || r.meta.next_token)) throw new Unknown(200);
-        const tweets = r.data === undefined ? [] : list(r.data);
-        if (tweets.length !== r.meta.result_count || tweets.some((t) => !isObj(t) || !isStr(t.id) || typeof t.text !== 'string' || !isTime(t.created_at))) throw new Unknown(200);
-        // start_time keeps X to the window, so it is covered only without a next page.
-        // A candidate is a standalone text tweet: no attachments (media, poll), no quote or reply.
-        // A candidate is a standalone text tweet: no attachments (media, poll), quote, card, article or long-post body.
-        const fits = (t: any) => ['attachments', 'referenced_tweets', 'card_uri', 'article', 'note_tweet'].every((k) => t[k] === undefined);
-        return decide(tweets.map((t) => ({ text: t.text, id: t.id, url: `https://x.com/i/status/${t.id}`, inWindow: true, confirm: fits(t) && confirmAt(t.created_at) })), !r.meta.next_token);
-      }
-      default:
-        return { status: 'unknown', error: `${a.platform} posts can only be checked by externalId` };
-    }
+    // Without its id a post is never confirmed: a search by text cannot tell a post from another with the
+    // same words (platforms restyle text, links and mentions), so the caller checks it by hand.
+    return { status: 'unknown', error: 'a post can be checked only by its externalId; without one, check it by hand' };
   } catch (err: any) {
     if (err instanceof EngineError) throw err;
     const status = err instanceof Unknown ? err.status : undefined;

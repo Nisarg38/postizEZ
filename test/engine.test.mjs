@@ -298,14 +298,6 @@ test('connect Instagram: sign-in, then pick the linked account', async () => {
 const masto = { platform: 'mastodon', externalId: '1099@social.example.org', tokens: { accessToken: 'masto-access', extra: { instance: 'https://social.example.org' } } };
 const bsky = { platform: 'bluesky', externalId: 'did:plc:me', tokens: { accessToken: 'bsky-access', extra: { service: 'https://bsky.social', identifier: 'me.bsky.social', appPassword: 'app-pw' } } };
 const CID = 'bafyreie5737gdxlw5i64vzichcalba3z2v5n6icifvx5xytvske7mr3hpm';
-const B32 = '234567abcdefghijklmnopqrstuvwxyz';
-/** A Bluesky record key (TID) for a time: what a PDS gives a post written then. */
-const tid = (ms, clock = 0) => {
-  let n = (BigInt(Math.floor(ms)) * 1000n << 10n) | BigInt(clock);
-  let out = '';
-  for (let i = 0; i < 13; i++) { out = B32[Number(n & 31n)] + out; n >>= 5n; }
-  return out;
-};
 /** Mastodon's verify_credentials: the token is the channel's own account. */
 const mastoMe = (id = '1099') => route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/verify_credentials/, () => json({ id, username: 'tester' }));
 /** The account's DID document in the PLC directory: its repository lives on `pds`. */
@@ -442,7 +434,7 @@ test('error mapping: X answers are judged by their status code', async () => {
 
 // ── checkStatus ──────────────────────────────────────────────────────────────
 
-test('checkStatus: by id, by text, and unknown', async () => {
+test('checkStatus: by id, and unknown', async () => {
   const e = engine();
   route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/555/, () => json({ id: '555', url: 'https://social.example.org/@tester/555' }));
   route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/556/, () => json({ error: 'Record not found' }, 404));
@@ -450,17 +442,6 @@ test('checkStatus: by id, by text, and unknown', async () => {
   assert.deepEqual(await e.checkStatus({ channel: masto, externalId: '555' }), { status: 'live', url: 'https://social.example.org/@tester/555' });
   // A Mastodon 404 is also its answer for a status the token cannot see: never proof.
   assert.deepEqual(await e.checkStatus({ channel: masto, externalId: '556' }), { status: 'unknown', error: 'mastodon lookup failed (HTTP 404)' });
-
-  const now = new Date().toISOString(); // newest first, as Mastodon orders them
-  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses/, () => json([
-    { id: '900', media_attachments: [], visibility: 'public', content: '<p>Something else</p>', created_at: now, url: 'u900' },
-    { id: '901', media_attachments: [], visibility: 'public', content: '<p>Hello &amp; welcome</p>', created_at: now, url: 'u901' },
-  ]));
-  assert.deepEqual(await e.checkStatus({ channel: masto, text: 'Hello & welcome', post: { text: 'Hello & welcome' }, since: Date.now() - 60_000 }), { status: 'live', externalId: '901', url: 'u901' });
-  // Links change on the way (shortened, abbreviated): a post with one is never confirmed by text.
-  assert.equal((await e.checkStatus({ channel: masto, since: Date.now() - 60_000, post: { text: 'Hello & welcome https://x.example' } })).status, 'unknown');
-  // No match is never proof: what a platform shows is not always the text that was sent.
-  assert.equal((await e.checkStatus({ channel: masto, text: 'Never posted', post: { text: 'Never posted' }, since: Date.now() - 60_000 })).status, 'unknown');
 
   // Bluesky asks the account's own server (no AppView lag).
   plc();
@@ -596,17 +577,6 @@ test('Instagram lookups use the page part of the token connect returned', async 
   assert.deepEqual(await engine().fetchMetrics({ channel: ig, externalIds: ['m1'] }), { m1: { likes: 1, comments: 0 } });
 });
 
-test('checkStatus by text: several matches or an incomplete scan are unknown, not live or missing', async () => {
-  const now = new Date().toISOString();
-  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses/, () => json([
-    { id: '1', media_attachments: [], visibility: 'public', content: '<p>Sale today https://a.example</p>', created_at: now },
-    { id: '2', media_attachments: [], visibility: 'public', content: '<p>Sale today https://b.example</p>', created_at: now },
-    ...Array.from({ length: 38 }, (_, i) => ({ id: `x${i}`, media_attachments: [], visibility: 'public', content: `<p>other ${i}</p>`, created_at: now })),
-  ]));
-  assert.equal((await engine().checkStatus({ channel: masto, text: 'Sale today https://a.example', post: { text: 'Sale today https://a.example' }, since: Date.now() - 60_000 })).status, 'unknown');
-  assert.equal((await engine().checkStatus({ channel: masto, text: 'Not among the 40 newest', post: { text: 'Not among the 40 newest' }, since: Date.now() - 60_000 })).status, 'unknown');
-});
-
 test('credentials are not sent across origins on a redirect', async () => {
   route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/77/, () => new Response(null, { status: 302, headers: { location: 'https://evil.example.net/steal' } }));
   route(/evil\.example\.net/, () => json({ id: '77' }));
@@ -701,15 +671,6 @@ test('X articles must be published, not drafts', async () => {
   assert.equal(requests.length, 0);
 });
 
-test('checkStatus by text: one match on a partial page is unknown', async () => {
-  const now = new Date().toISOString();
-  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses/, () => json([
-    { id: '1', media_attachments: [], visibility: 'public', content: '<p>Only once</p>', created_at: now },
-    ...Array.from({ length: 39 }, (_, i) => ({ id: `x${i}`, media_attachments: [], visibility: 'public', content: `<p>other ${i}</p>`, created_at: now })),
-  ]));
-  assert.equal((await engine().checkStatus({ channel: masto, text: 'Only once', post: { text: 'Only once' }, since: Date.now() - 60_000 })).status, 'unknown');
-});
-
 test('Mastodon connects for different callers interleave without mixing up their redirects', async () => {
   const e = engine();
   const bases = ['https://one.example.com', 'https://two.example.com'];
@@ -754,20 +715,6 @@ test('a Facebook post with a place keeps the no-redirect rule for its create', a
   assert.equal(r.status, 'unclear');
 });
 
-test('checkStatus by text: a short Mastodon page with a next link, and Bluesky reposts', async () => {
-  const now = new Date().toISOString();
-  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses/, () => new Response(JSON.stringify([{ id: '1', media_attachments: [], visibility: 'public', content: '<p>other</p>', created_at: now }]), {
-    headers: { 'content-type': 'application/json', link: '<https://social.example.org/api/v1/accounts/1099/statuses?max_id=1>; rel="next"' },
-  }));
-  assert.equal((await engine().checkStatus({ channel: masto, text: 'Hello', post: { text: 'Hello' }, since: Date.now() - 60_000 })).status, 'unknown');
-
-  // Bluesky reads the account's own repository: reposts of others are not in it.
-  plc();
-  const key = tid(Date.now());
-  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.listRecords/, () => json({ records: [{ uri: `at://did:plc:me/app.bsky.feed.post/${key}`, value: { text: 'Hello', createdAt: now } }] }));
-  assert.deepEqual(await engine().checkStatus({ channel: bsky, text: 'Hello', post: { text: 'Hello' }, since: Date.now() - 60_000 }), { status: 'live', externalId: `at://did:plc:me/app.bsky.feed.post/${key}`, url: `https://bsky.app/profile/did:plc:me/post/${key}` });
-});
-
 test('Meta token exchanges do not follow a redirect to another host', async () => {
   const e = engine();
   const start = await e.connectStart({ platform: 'facebook', redirectUri: redirect('facebook') });
@@ -788,20 +735,6 @@ test('Retry-After as an HTTP date', async () => {
 test('lookups: an answer that is not the expected JSON is unknown, never missing', async () => {
   route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/555/, () => new Response('<html>proxy</html>', { status: 200, headers: { 'content-type': 'text/html' } }));
   assert.equal((await engine().checkStatus({ channel: masto, externalId: '555' })).status, 'unknown');
-  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/1234567\/posts/, () => json({ unexpected: true }));
-  assert.equal((await engine().checkStatus({ channel: { platform: 'facebook', externalId: '1234567', tokens: { accessToken: 'p' } }, text: 'hi', since: Date.now() - 60_000 })).status, 'unknown');
-});
-
-test('Link rel=next is recognised quoted, unquoted and among other rels', async () => {
-  const now = new Date().toISOString();
-  for (const link of ['<https://s/x?max_id=1>; rel=next', '<https://s/p>; rel="prev", <https://s/n>; rel="next"', '<https://s/n>; rel="next prev"']) {
-    reset();
-    route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses/, () => new Response(JSON.stringify([{ id: '1', media_attachments: [], visibility: 'public', content: '<p>Hello</p>', created_at: now }]), { headers: { 'content-type': 'application/json', link } }));
-    assert.equal((await engine().checkStatus({ channel: masto, text: 'Hello', post: { text: 'Hello' }, since: Date.now() - 60_000 })).status, 'unknown', link);
-  }
-  reset();
-  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses/, () => new Response(JSON.stringify([{ id: '1', media_attachments: [], visibility: 'public', content: '<p>Hello</p>', created_at: now }]), { headers: { 'content-type': 'application/json', link: '<https://s/p>; rel="prev"' } }));
-  assert.equal((await engine().checkStatus({ channel: masto, text: 'Hello', post: { text: 'Hello' }, since: Date.now() - 60_000 })).status, 'live');
 });
 
 // ── checkStatus: `missing` only with proof ───────────────────────────────────
@@ -823,9 +756,6 @@ test('lookups: ambiguous HTTP and provider errors are unknown, never missing', a
   await unknown({ channel: masto, externalId: '556' }, 'an HTML 404');
   route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/557/, () => json({ error: 'Something else' }, 404));
   await unknown({ channel: masto, externalId: '557' }, 'a 404 without Mastodon\'s documented body');
-  // A 404 on the account timeline is not proof that one post is absent.
-  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses/, () => json({ error: 'Record not found' }, 404));
-  await unknown({ channel: masto, text: 'Hello', since: since() }, 'a 404 on the timeline');
   // Meta code 100 also means "exists, but no permission"; 803 is about aliases.
   route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1_1\?/, () => json({ error: { message: 'Unsupported get request. Object does not exist, cannot be loaded due to missing permissions', code: 100, error_subcode: 33 } }, 400));
   route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1_2\?/, () => json({ error: { message: 'Some of the aliases you requested do not exist', code: 803 } }, 404));
@@ -839,10 +769,8 @@ test('lookups: ambiguous HTTP and provider errors are unknown, never missing', a
   plc();
   route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.getRecord\?.*rkey=a404/, () => json({ error: 'RecordNotFound' }, 404));
   route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.getRecord\?.*rkey=ahtml/, () => new Response('{"error":"RecordNotFound"}', { status: 400, headers: { 'content-type': 'text/html' } }));
-  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.listRecords/, () => json({ error: 'RecordNotFound' }, 400));
   await unknown({ channel: bsky, externalId: 'at://did:plc:me/app.bsky.feed.post/a404' }, 'RecordNotFound with a 404');
   await unknown({ channel: bsky, externalId: 'at://did:plc:me/app.bsky.feed.post/ahtml' }, 'RecordNotFound not as JSON');
-  await unknown({ channel: bsky, text: 'Hello', since: since() }, 'RecordNotFound on listRecords');
   // X: only its documented resource-not-found for this tweet id is missing.
   route(/GET https:\/\/api\.(twitter|x)\.com\/2\/tweets\/111/, () => json({ errors: [{ type: 'https://api.twitter.com/2/problems/resource-not-found', resource_type: 'tweet', resource_id: '111', parameter: 'id', title: 'Not Found Error' }] }));
   route(/GET https:\/\/api\.(twitter|x)\.com\/2\/tweets\/112/, () => json({ errors: [{ type: 'https://api.twitter.com/2/problems/not-authorized-for-resource', resource_type: 'tweet', resource_id: '112' }] }));
@@ -870,8 +798,6 @@ test('Bluesky lookups ask the PDS in the DID document, not the login server', as
   route(/login\.example\.com\/xrpc\/com\.atproto\.repo/, () => json({ error: 'RecordNotFound' }, 400));
   assert.deepEqual(await engine().checkStatus({ channel: moved, externalId: 'at://did:plc:me/app.bsky.feed.post/3kok' }), { status: 'live', url: 'https://bsky.app/profile/did:plc:me/post/3kok' });
   assert.equal((await engine().checkStatus({ channel: moved, externalId: 'at://did:plc:me/app.bsky.feed.post/3kzz' })).status, 'unknown');
-  route(/GET https:\/\/pds\.example\.net\/xrpc\/com\.atproto\.repo\.listRecords/, () => json({ records: [rec(tid(Date.now()), 'Hello')] }));
-  assert.equal((await engine().checkStatus({ channel: moved, text: 'Hello', post: { text: 'Hello' }, since: since() })).status, 'live');
   assert.equal(requests.filter((r) => /login\.example\.com\/xrpc\/com\.atproto\.repo/.test(r.url)).length, 0, 'the login server\'s repository is never read');
 
 
@@ -904,18 +830,8 @@ test('Bluesky lookups ask the PDS in the DID document, not the login server', as
   assert.equal((await engine().checkStatus({ channel: web, externalId: 'at://did:web:me.example.com/app.bsky.feed.post/3k' })).status, 'live');
 });
 
-test('lookups: malformed entries and partial answers are unknown', async () => {
+test('lookups: malformed answers by id are unknown', async () => {
   plc();
-  const list = (body) => route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.listRecords/, () => json(body));
-  const bskyText = async () => (await engine().checkStatus({ channel: bsky, text: 'Hello', post: { text: 'Hello' }, since: since() })).status;
-  list({ records: [{}] });
-  assert.equal(await bskyText(), 'unknown', 'records: [{}] and no cursor');
-  list({ records: [{ uri: 'at://did:plc:other/app.bsky.feed.post/3k', value: { text: 'x', createdAt: new Date().toISOString() } }] });
-  assert.equal(await bskyText(), 'unknown', 'a record of another repository');
-  list({ records: [rec('3k', 'x')], cursor: 5 });
-  assert.equal(await bskyText(), 'unknown', 'a cursor that is not a string');
-  list({ cursor: 'c' });
-  assert.equal(await bskyText(), 'unknown', 'no records list');
   // By id: a record must come back, for the URI asked.
   route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.getRecord\?.*rkey=e1/, () => json({}));
   route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.getRecord\?.*rkey=e2/, () => json(rec('other', 'x')));
@@ -925,110 +841,16 @@ test('lookups: malformed entries and partial answers are unknown', async () => {
   assert.equal((await engine().checkStatus({ channel: masto, externalId: '600' })).status, 'unknown', 'Mastodon 200 {}');
   route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1_5\?/, () => json({ permalink_url: 'https://fb.example.com/p' }));
   assert.equal((await engine().checkStatus({ channel: fb, externalId: 'p1_5' })).status, 'unknown', 'Graph answer without the id');
-  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses/, () => json([{ id: '1' }]));
-  assert.equal((await engine().checkStatus({ channel: masto, text: 'Hello', post: { text: 'Hello' }, since: since() })).status, 'unknown', 'a status without content or time');
-
-  // X: an absent `data` is an empty window only with valid zero-result metadata.
-  const timeline = (body) => route(/GET https:\/\/api\.(twitter|x)\.com\/2\/users\/42\/tweets/, () => json(body));
-  const xText = async () => (await engine().checkStatus({ channel: xch, text: 'Hello', since: since() })).status;
-  timeline({});
-  assert.equal(await xText(), 'unknown', 'no data, no meta');
-  timeline({ meta: { result_count: 3 } });
-  assert.equal(await xText(), 'unknown', 'no data, yet three results');
-  timeline({ meta: { result_count: 0, next_token: 'n' } });
-  assert.equal(await xText(), 'unknown', 'no data, but a next page');
-  timeline({ errors: [{ title: 'partial' }], meta: { result_count: 0 } });
-  assert.equal(await xText(), 'unknown', 'errors');
-  timeline({ data: [{ id: '1' }], meta: { result_count: 1 } });
-  assert.equal(await xText(), 'unknown', 'a tweet without text or time');
-  timeline({ meta: { result_count: 0 } });
-  assert.equal(await xText(), 'unknown', 'without the post, it may have been an article, which the timeline does not hold');
-  assert.equal((await engine().checkStatus({ channel: xch, text: 'Hello', since: since(), post: { text: 'Hello' } })).status, 'unknown', 'no posts in the window: still not proof');
-  assert.equal((await engine().checkStatus({ channel: xch, since: since(), post: { text: 'Hello', settings: { post_type: 'article', article_status: 'published' } } })).status, 'unknown', 'an article');
-  timeline({ data: [{ id: '7', text: 'Hello', created_at: new Date().toISOString() }], meta: { result_count: 1 } });
-  assert.equal((await engine().checkStatus({ channel: xch, text: 'Hello', since: since() })).status, 'unknown', 'without post it may have been an article');
-  assert.deepEqual(await engine().checkStatus({ channel: xch, text: 'Hello', since: since(), post: { text: 'Hello' } }), { status: 'live', externalId: '7', url: 'https://x.com/i/status/7' });
-});
-
-test('Bluesky by text: coverage comes from the record keys, not createdAt, within a few pages', async () => {
-  plc();
-  const now = Date.now();
-  const pages = [];
-  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.listRecords/, (r) => {
-    const cursor = query(r.url).cursor;
-    return json(pages[cursor ? Number(cursor) : 0]);
-  });
-  // A first-page post backdated to last year (its key is new), and the match on page two.
-  pages[0] = { records: [rec(tid(now - 1000), 'Backdated', '2025-01-01T00:00:00.000Z')], cursor: '1' };
-  pages[1] = { records: [rec(tid(now - 2000), 'Hello'), rec(tid(now - 3600_000), 'Old')] };
-  assert.deepEqual(await engine().checkStatus({ channel: bsky, text: 'Hello', post: { text: 'Hello' }, since: now - 60_000 }), {
-    status: 'live', externalId: `at://did:plc:me/app.bsky.feed.post/${tid(now - 2000)}`, url: `https://bsky.app/profile/did:plc:me/post/${tid(now - 2000)}`,
-  });
-  assert.equal(requests.filter((r) => /listRecords/.test(r.url)).length, 2);
-
-  // A page that reaches a key older than the window covers it, even with a cursor left.
-  reset();
-  plc();
-  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.listRecords/, (r) => json(pages[query(r.url).cursor ? Number(query(r.url).cursor) : 0]));
-  bskyLogin();
-  pages[0] = { records: [rec(tid(now - 1000), 'Other'), rec(tid(now - 3 * 3600_000), 'Hello', new Date(now - 3 * 3600_000).toISOString())], cursor: '1' };
-  assert.equal((await engine().checkStatus({ channel: bsky, text: 'Never', post: { text: 'Never' }, since: now - 60_000 })).status, 'unknown', 'no match is never proof');
-  assert.equal(requests.filter((r) => /listRecords/.test(r.url)).length, 1, 'one page was enough to cover the window');
-
-  // Pages that never get past the window: unknown after a bounded number of pages.
-  reset();
-  plc();
-  let n = 0;
-  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.listRecords/, () => { n++; return json({ records: [rec(tid(now - n * 1000), `p${n}`)], cursor: `c${n}` }); });
-  assert.equal((await engine().checkStatus({ channel: bsky, text: 'Never', post: { text: 'Never' }, since: now - 60_000 })).status, 'unknown');
-  assert.equal(n, 3, 'at most three pages');
-
-  // Out of key order, or a cursor that does not move: unknown.
-  reset();
-  plc();
-  pages[0] = { records: [rec(tid(now - 3600_000), 'a'), rec(tid(now - 1000), 'b')] };
-  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.listRecords/, () => json(pages[0]));
-  assert.equal((await engine().checkStatus({ channel: bsky, text: 'Never', post: { text: 'Never' }, since: now - 60_000 })).status, 'unknown');
-  reset();
-  plc();
-  let m = 0;
-  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.listRecords/, () => json({ records: [rec(tid(now - ++m * 1000), 'x')], cursor: 'same' }));
-  assert.equal((await engine().checkStatus({ channel: bsky, text: 'Never', post: { text: 'Never' }, since: now - 60_000 })).status, 'unknown');
-  assert.equal(m, 2);
-});
-
-test('Mastodon Link header: parsed structurally, relations case-insensitive, unparseable is unknown', async () => {
-  const now = new Date().toISOString();
-  const page = (link) => {
-    reset();
-    route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses/, () => new Response(JSON.stringify([{ id: '1', media_attachments: [], visibility: 'public', content: '<p>Hello</p>', created_at: now }]), { headers: { 'content-type': 'application/json', link } }));
-    return engine().checkStatus({ channel: masto, text: 'Hello', post: { text: 'Hello' }, since: Date.now() - 60_000 });
-  };
-  for (const link of ['<https://s/n>; rel="NEXT"', '<https://s/n>; REL=Next', '<https://s/p>; title="x"; rel="prev next"', '<https://s/a,b>; rel=next']) {
-    assert.equal((await page(link)).status, 'unknown', link);
-  }
-  // "rel=next" inside a quoted parameter is not a relation.
-  assert.equal((await page('<https://s/p>; title="a; rel=next, <https://s/x>"; rel="prev"')).status, 'live');
-  for (const link of ['garbage', '<https://s/n>; rel="next', '<https://s/n> rel=next', '<https://s/n>;;']) {
-    const r = await page(link);
-    assert.equal(r.status, 'unknown', link);
-  }
 });
 
 test('Bluesky lookups never follow a redirect', async () => {
   plc();
   route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.getRecord/, () => new Response(null, { status: 302, headers: { location: 'https://evil.example.net/xrpc/com.atproto.repo.getRecord' } }));
-  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.listRecords/, () => new Response(null, { status: 301, headers: { location: '/xrpc/com.atproto.repo.listRecords?again=1' } }));
-  route(/evil|again=1/, () => json({ error: 'RecordNotFound' }, 400));
+  route(/evil/, () => json({ error: 'RecordNotFound' }, 400));
+
   const r = await engine().checkStatus({ channel: bsky, externalId: 'at://did:plc:me/app.bsky.feed.post/3k' });
   assert.deepEqual(r, { status: 'unknown', error: 'bluesky lookup failed (HTTP 302)' });
   assert.equal(requests.filter((q) => !/plc\.directory/.test(q.url)).length, 1, 'exactly one request to the PDS, none to the redirect target');
-  reset();
-  plc();
-  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.listRecords/, () => new Response(null, { status: 301, headers: { location: '/xrpc/com.atproto.repo.listRecords?again=1' } }));
-  route(/again=1/, () => json({ records: [] }));
-  assert.equal((await engine().checkStatus({ channel: bsky, text: 'Hello', post: { text: 'Hello' }, since: since() })).status, 'unknown', 'not even within the same origin');
-  assert.equal(requests.filter((q) => /again=1/.test(q.url)).length, 0);
 });
 
 test('lookup errors are a fixed diagnostic: platform and HTTP status, nothing the platform said', async () => {
@@ -1263,50 +1085,9 @@ test('X lookups: absence needs a direct 200 JSON answer; requests are signed wit
   assert.equal((await engine().checkStatus({ channel: xch, externalId: '111' })).status, 'missing');
 });
 
-test('lists that can prove absence: strict JSON, no redirect, no error envelope, strict times', async () => {
-  const fbPost = { text: 'Hello' };
-  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1\/posts/, () => json({ error: { code: 190 }, data: [], paging: { next: null } }));
-  assert.equal((await engine().checkStatus({ channel: fb, since: since(), post: fbPost })).status, 'unknown', 'an error envelope with an empty list');
-  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1\/posts/, () => json({ data: [], paging: { next: null } }));
-  assert.equal((await engine().checkStatus({ channel: fb, since: since(), post: fbPost })).status, 'unknown', 'paging.next null');
-  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1\/posts/, () => json({ data: [{ id: 'p1_1', message: 'x', created_time: '1' }] }));
-  assert.equal((await engine().checkStatus({ channel: fb, since: since(), post: fbPost })).status, 'unknown', 'a time that is not ISO 8601');
-  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1\/posts/, () => json({ data: [{ id: 'p1_1', message: 'Hello', created_time: new Date().toISOString().replace('Z', '+0000').replace(/\.\d+/, '') }] }));
-  assert.equal((await engine().checkStatus({ channel: fb, since: since(), post: fbPost })).status, 'live', 'Graph\'s own time format');
-
-  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses\?limit/, () => new Response(null, { status: 301, headers: { location: '/api/v1/accounts/1099/statuses?again=1' } }));
-  route(/again=1/, () => new Response('[]', { headers: { 'content-type': 'text/plain', link: '<https://s/n>; rel' } }));
-  assert.equal((await engine().checkStatus({ channel: masto, text: 'Hello', post: { text: 'Hello' }, since: since() })).status, 'unknown', 'a redirected list');
-  assert.equal(requests.filter((q) => /again=1/.test(q.url)).length, 0);
-  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses\?limit/, () => new Response('[]', { headers: { 'content-type': 'text/plain' } }));
-  assert.equal((await engine().checkStatus({ channel: masto, text: 'Hello', post: { text: 'Hello' }, since: since() })).status, 'unknown', 'not declared JSON');
-  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses\?limit/, () => new Response('[]', { headers: { 'content-type': 'application/json', link: '<https://s/n>; rel' } }));
-  assert.equal((await engine().checkStatus({ channel: masto, text: 'Hello', post: { text: 'Hello' }, since: since() })).status, 'unknown', 'rel without a value');
-  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses\?limit/, () => new Response('[]', { headers: { 'content-type': 'application/json' } }));
-  assert.equal((await engine().checkStatus({ channel: masto, text: 'Hello', post: { text: 'Hello' }, since: since() })).status, 'unknown', 'an empty, complete list: still not proof');
-  route(/GET https:\/\/social\.example\.org\/api\/v1\/statuses\/559/, () => new Response(JSON.stringify({ error: 'Record not found' }), { status: 404, headers: { 'content-type': 'application/json-patch+json.invalid' } }));
-  mastoMe();
-  assert.equal((await engine().checkStatus({ channel: masto, externalId: '559' })).status, 'unknown', 'a malformed media type');
-});
-
-test('by text, only a standalone text post is confirmed (Meta: never a story, a photo post or an Instagram post)', async () => {
-  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1\/posts/, () => json({ data: [{ id: 'p1_3', message: 'Hello', created_time: new Date().toISOString() }] }));
-  const fbAsk = (post) => engine().checkStatus({ channel: fb, since: since(), text: 'Hello', ...(post ? { post } : {}) });
-  const img = [{ url: 'https://cdn.example.com/a.jpg', type: 'image' }];
-  assert.equal((await fbAsk()).status, 'unknown', 'kind not given');
-  assert.equal((await fbAsk({ text: 'Hello', settings: { post_type: 'story' } })).status, 'unknown', 'a story');
-  assert.equal((await fbAsk({ text: 'Hello', media: img })).status, 'unknown', 'a photo post');
-  assert.equal((await fbAsk({ text: 'Hello', media: [{ url: 'https://cdn.example.com/v.mp4', type: 'video' }] })).status, 'unknown', 'a Reel');
-  assert.deepEqual(await fbAsk({ text: 'Hello' }), { status: 'live', externalId: 'p1_3' }, 'a text post');
-  const ig = { platform: 'instagram', externalId: 'ig1', tokens: { accessToken: 'a___b' } };
-  assert.equal((await engine().checkStatus({ channel: ig, since: since(), post: { text: 'Hello', media: img } })).status, 'unknown', 'Instagram is never confirmed by text');
-  assert.equal(requests.filter((q) => /ig1\/media/.test(q.url)).length, 0);
-});
-
-test('Bluesky: the DID document must pass the SDK\'s checks; keys get clock slack', async () => {
+test('Bluesky: the DID document must pass the SDK\'s checks', async () => {
   const doc = (extra) => route(/GET https:\/\/plc\.directory\//, () => json({ id: 'did:plc:me', service: [{ id: '#atproto_pds', type: 'AtprotoPersonalDataServer', serviceEndpoint: 'https://pds.example.net' }], ...extra }));
   route(/pds\.example\.net\/xrpc\/com\.atproto\.repo\.getRecord/, () => json({ error: 'RecordNotFound' }, 400));
-  route(/POST https:\/\/bsky\.social\/xrpc\/com\.atproto\.server\.createSession/, () => json({ accessJwt: 'a', refreshJwt: 'r', did: 'did:plc:me', didDoc: didDoc('https://pds.example.net') }));
   const ask = () => engine().checkStatus({ channel: bsky, externalId: 'at://did:plc:me/app.bsky.feed.post/3k' });
   doc({ alsoKnownAs: 'not-a-list' });
   assert.equal((await ask()).status, 'unknown', 'a document the SDK would reject (so it would write to the login server)');
@@ -1314,25 +1095,6 @@ test('Bluesky: the DID document must pass the SDK\'s checks; keys get clock slac
   assert.equal((await ask()).status, 'unknown', 'a malformed service entry');
   doc({});
   assert.equal((await ask()).status, 'unknown', 'a valid document, and RecordNotFound: still not proof');
-
-  // The PDS clock may run behind: a key five minutes before `since` still counts as in the window.
-  reset();
-  plc();
-  const now = Date.now();
-  // The engine set createdAt (now); the PDS, half an hour behind, gave an older key.
-  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.listRecords/, () => json({ records: [rec(tid(now - 30 * 60_000), 'Hello', new Date(now).toISOString()), rec(tid(now - 3 * 3600_000), 'Old')], cursor: 'c' }));
-  assert.equal((await engine().checkStatus({ channel: bsky, text: 'Hello', post: { text: 'Hello' }, since: now - 60_000 })).status, 'live', 'a PDS clock half an hour behind');
-  // A same-text post from before `since` (by createdAt) is not this one, whatever its key.
-  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.listRecords/, () => json({ records: [rec(tid(now - 30 * 60_000), 'Hello', new Date(now - 30 * 60_000).toISOString()), rec(tid(now - 3 * 3600_000), 'Old')], cursor: 'c' }));
-  assert.equal((await engine().checkStatus({ channel: bsky, text: 'Hello', post: { text: 'Hello' }, since: now - 60_000 })).status, 'unknown', 'an older post with the same text');
-  // A PDS whose Date header is far from the engine's clock cannot prove coverage by key.
-  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.listRecords/, () => new Response(JSON.stringify({ records: [rec(tid(now - 3 * 3600_000), 'Old')] }), { headers: { 'content-type': 'application/json', date: new Date(now - 3600_000).toUTCString() } }));
-  bskyLogin();
-  assert.equal((await engine().checkStatus({ channel: bsky, text: 'Hello', post: { text: 'Hello' }, since: now - 60_000 })).status, 'unknown', 'clock an hour off');
-  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.listRecords/, () => new Response(JSON.stringify({ records: [rec(tid(now - 3 * 3600_000), 'Old')] }), { headers: { 'content-type': 'application/json' } }));
-  assert.equal((await engine().checkStatus({ channel: bsky, text: 'Hello', post: { text: 'Hello' }, since: now - 60_000 })).status, 'unknown', 'no Date header');
-  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.listRecords/, () => json({ records: [rec(tid(now - 3 * 3600_000), 'Old')] }));
-  assert.equal((await engine().checkStatus({ channel: bsky, text: 'Hello', post: { text: 'Hello' }, since: now - 60_000 })).status, 'unknown', 'covered, no match: still not proof');
 });
 
 test('per-call app: null is not "none", and secrets that could change a URL are refused', async () => {
@@ -1382,45 +1144,6 @@ test('per-call app: a pending blob follows the client id, so a rotated secret ca
 
 // ── Regressions from the third review ────────────────────────────────────────
 
-test('text lookups: malformed relations, impossible dates, video files, and the window asked for', async () => {
-  const page = (body, link) => route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses\?limit/, () => new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json', ...(link ? { link } : {}) } }));
-  const ask = (extra = {}) => engine().checkStatus({ channel: masto, text: 'Hello', post: { text: 'Hello' }, since: since(), ...extra });
-  page([], '<https://s/n>; rel="next,prev"');
-  assert.equal((await ask()).status, 'unknown', 'rel="next,prev" does not parse');
-  page([{ id: '1', media_attachments: [], visibility: 'public', content: '<p>Other</p>', created_at: '2026-11-31T00:00:00Z' }]);
-  assert.equal((await ask()).status, 'unknown', 'November 31st');
-  page([]);
-  for (const extra of [{}, { since: Date.now() - 9 * 86400_000 }, { since: undefined }, { since: Date.now() + 5 * 60_000 }]) {
-    assert.equal((await ask(extra)).status, 'unknown', `never missing by text: ${JSON.stringify(extra)}`);
-  }
-  // A post from before `since` never confirms, also inside the clock slack or with a future since (capped at now).
-  page([{ id: '1', media_attachments: [], visibility: 'public', content: '<p>Hello</p>', created_at: new Date(Date.now() - 20_000).toISOString() }]);
-  assert.equal((await ask({ since: Date.now() + 5 * 60_000 })).status, 'unknown', 'a future since');
-  assert.equal((await ask({ since: Date.now() - 5_000 })).status, 'unknown', 'a post from before a recent since');
-  assert.equal((await ask({ since: Date.now() - 60_000 })).status, 'live');
-
-  // A post with media (whatever Postiz made of it: photo, video) is never confirmed by text.
-  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1\/posts/, () => json({ data: [{ id: 'p1_4', message: 'Hello', created_time: new Date().toISOString(), attachments: { data: [{ media_type: 'photo' }] } }] }));
-  const fbAsk = (media) => engine().checkStatus({ channel: fb, since: since(), post: { text: 'Hello', media, settings: { as_reel: false } } });
-  assert.equal((await fbAsk([{ type: 'image', url: 'https://cdn.example.com/clip.mp4' }])).status, 'unknown', 'declared an image, but an .mp4');
-  assert.equal((await fbAsk([{ type: 'image', url: 'https://cdn.example.com/download.jpg?file=clip.mp4&sig=abc' }])).status, 'unknown', '.mp4 in the query');
-  assert.equal((await fbAsk([{ type: 'image', url: 'https://cdn.example.com/photo' }])).status, 'unknown', 'no image extension');
-  assert.equal((await fbAsk([{ type: 'image', url: 'https://cdn.example.com/photo.png?x=1' }])).status, 'unknown', 'any post with media');
-});
-
-test('text lookups match what Postiz sent, and near matches are never "missing"', async () => {
-  const page = (content) => route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses\?limit/, () => json([{ id: '9', media_attachments: [], visibility: 'public', content, created_at: new Date().toISOString(), url: 'u9' }]));
-  // Text with markup (Postiz restyles it, e.g. <strong> as Unicode bold, and providers restyle it again) is never confirmed by text.
-  page('<p>𝗛𝗲𝗹𝗹𝗼 there</p>');
-  assert.equal((await engine().checkStatus({ channel: masto, text: '<p><strong>Hello</strong> there</p>', post: { text: '<p><strong>Hello</strong> there</p>' }, since: since() })).status, 'unknown');
-  page('<p>Hello there</p>');
-  assert.deepEqual(await engine().checkStatus({ channel: masto, post: { text: 'Hello there' }, since: since() }), { status: 'live', externalId: '9', url: 'u9' });
-  for (const [content, why] of [['<p>hello THERE!</p>', 'case and punctuation'], ['<p>Hello there, and more besides</p>', 'a longer text containing it'], ['<p>𝐇𝐞𝐥𝐥𝐨 there</p>', 'other Unicode styling']]) {
-    page(content);
-    assert.equal((await engine().checkStatus({ channel: masto, text: 'Hello there', post: { text: 'Hello there' }, since: since() })).status, 'unknown', why);
-  }
-});
-
 test('per-call app: secrets cut at a truncation boundary, inside tokens, in carried warnings, and malformed input', async () => {
   // X's error carries the platform's body, cut at 2000 characters: wherever the cut falls, no start of the secret is left.
   for (const pad of [1940, 1945, 1950, 1955, 1960]) {
@@ -1462,20 +1185,6 @@ test('per-call app: secrets cut at a truncation boundary, inside tokens, in carr
 
 // ── Regressions from the fourth review ───────────────────────────────────────
 
-test('a search by text never answers missing, whatever the platform shows', async () => {
-  // X keeps link text Postiz flattened; Mastodon shows a mention as @alice.
-  route(/GET https:\/\/api\.x\.com\/2\/users\/42\/tweets/, () => json({ data: [{ id: '8', text: 'Read today’s update now', created_at: new Date().toISOString() }], meta: { result_count: 1 } }));
-  const x = await engine().checkStatus({ channel: xch, since: since(), post: { text: 'Read <a href="https://example.com/u">today’s update</a> now' } });
-  assert.notEqual(x.status, 'missing');
-  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses\?limit/, () => json([{ id: '9', media_attachments: [], visibility: 'public', content: '<p>Hi <span class="h-card"><a href="https://mastodon.social/@alice" class="u-url mention">@<span>alice</span></a></span> there</p>', created_at: new Date().toISOString() }]));
-  assert.equal((await engine().checkStatus({ channel: masto, text: 'Hi @alice@mastodon.social there', post: { text: 'Hi @alice@mastodon.social there' }, since: since() })).status, 'unknown');
-  // A short text inside a longer post is a near match, not "the only one".
-  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses\?limit/, () => json([{ id: '10', media_attachments: [], visibility: 'public', content: '<p>Hi there</p>', created_at: new Date().toISOString() }]));
-  const short = await engine().checkStatus({ channel: masto, text: 'Hi', post: { text: 'Hi' }, since: since() });
-  assert.equal(short.status, 'unknown');
-  assert.match(short.error, /nearly matches/);
-});
-
 test('the engine\'s own app secret is cut out of diagnostics, without a per-call app', async () => {
   route(/POST https:\/\/api\.(twitter|x)\.com\/2\/tweets/, () => json({ title: 'Forbidden', detail: `consumer secret ${env.X_API_SECRET} rejected` }, 403));
   const r = await engine().publish({ channel: xch, post: { text: 'hi' } });
@@ -1507,49 +1216,10 @@ test('Facebook by id: live only when published', async () => {
   assert.deepEqual(await ask('7003'), { status: 'live', url: 'u7003' });
 });
 
-test('Facebook by text: a text post is not taken for a photo post with the same caption', async () => {
-  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1\/posts/, () => json({ data: [{ id: 'p1_30', message: 'Hello', created_time: new Date().toISOString() }] }));
-  const photo = { text: 'Hello', media: [{ url: 'https://cdn.example.com/a.jpg', type: 'image' }] };
-  assert.equal((await engine().checkStatus({ channel: fb, since: since(), post: photo })).status, 'unknown');
-  assert.deepEqual(await engine().checkStatus({ channel: fb, since: since(), post: { text: 'Hello' } }), { status: 'live', externalId: 'p1_30' });
-});
-
 test('a token carrying the engine\'s own app secret is refused, without a per-call app', async () => {
   route(/POST https:\/\/www\.linkedin\.com\/oauth\/v2\/accessToken/, () => json({ access_token: `t-${env.LINKEDIN_CLIENT_SECRET}`, expires_in: 3600 }));
   route(/GET https:\/\/api\.linkedin\.com\/v2\/(userinfo|me)/, () => json({ sub: 's', name: 'n', vanityName: 'v' }));
   await rejects(engine().refreshToken({ channel: { ...li, tokens: { accessToken: 'old', refreshToken: 'rt' } } }), 'platform');
-});
-
-test('by text, a candidate must be a standalone text post too', async () => {
-  // Facebook: a same-caption video, photo or link post is not the text post.
-  for (const att of [{ media_type: 'video' }, { media_type: 'photo' }, { media_type: 'link' }]) {
-    route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1\/posts/, () => json({ data: [{ id: 'p1_40', message: 'Hello', created_time: new Date().toISOString(), attachments: { data: [att] } }] }));
-    assert.equal((await engine().checkStatus({ channel: fb, since: since(), post: { text: 'Hello' } })).status, 'unknown', att.media_type);
-  }
-  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/p1\/posts/, () => json({ data: [{ id: 'p1_42', message: 'Hello', created_time: new Date().toISOString() }] }));
-  assert.equal((await engine().checkStatus({ channel: fb, since: since(), post: { text: 'Hello', settings: { url: 'https://example.com' } } })).status, 'unknown', 'a link post, even against a plain candidate');
-  // X: photos, polls, quotes are not the text tweet; a post with media is never confirmed by text.
-  for (const extra of [{ attachments: { media_keys: ['3_1'] } }, { attachments: { poll_ids: ['p1'] } }, { referenced_tweets: [{ type: 'quoted', id: '1' }] }]) {
-    route(/GET https:\/\/api\.x\.com\/2\/users\/42\/tweets/, () => json({ data: [{ id: '50', text: 'Hello', created_at: new Date().toISOString(), ...extra }], meta: { result_count: 1 } }));
-    assert.equal((await engine().checkStatus({ channel: xch, since: since(), post: { text: 'Hello' } })).status, 'unknown', JSON.stringify(extra));
-  }
-  route(/GET https:\/\/api\.x\.com\/2\/users\/42\/tweets/, () => json({ data: [{ id: '51', text: 'Hello', created_at: new Date().toISOString() }], meta: { result_count: 1 } }));
-  assert.equal((await engine().checkStatus({ channel: xch, since: since(), post: { text: 'Hello', media: [{ url: 'https://cdn.example.com/a.jpg', type: 'image' }] } })).status, 'unknown');
-  assert.equal((await engine().checkStatus({ channel: xch, since: since(), post: { text: 'Hello' } })).status, 'live');
-  // Mastodon: a same-caption reply, media status or poll is not the text status.
-  for (const extra of [{ in_reply_to_id: '5' }, { media_attachments: [{ id: 'm' }] }, { poll: { id: 'p' } }]) {
-    route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses\?limit/, () => json([{ id: '60', media_attachments: [], visibility: 'public', content: '<p>Hello</p>', created_at: new Date().toISOString(), ...extra }]));
-    assert.equal((await engine().checkStatus({ channel: masto, text: 'Hello', post: { text: 'Hello' }, since: since() })).status, 'unknown', JSON.stringify(extra));
-  }
-  // Bluesky: a reply or a post with an embed is not the text post.
-  plc();
-  for (const extra of [{ reply: { root: {}, parent: {} } }, { embed: { $type: 'app.bsky.embed.images' } }]) {
-    const record = rec(tid(Date.now()), 'Hello');
-    Object.assign(record.value, extra);
-    route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.listRecords/, () => json({ records: [record] }));
-    assert.equal((await engine().checkStatus({ channel: bsky, text: 'Hello', post: { text: 'Hello' }, since: since() })).status, 'unknown', JSON.stringify(extra));
-  }
-  assert.equal((await engine().checkStatus({ channel: bsky, since: since(), post: { text: 'Hello', media: [{ url: 'https://cdn.example.com/a.jpg', type: 'image' }] } })).status, 'unknown', 'a Bluesky post with media');
 });
 
 test('Facebook by id: a video with an error is not live, whatever its flags', async () => {
@@ -1615,21 +1285,6 @@ test('tokens carrying a secret are refused in each encoding', async () => {
 
 // ── Regressions from the seventh review ──────────────────────────────────────
 
-test('by text, Mastodon and Bluesky also need post; Mastodon link cards and quotes are not plain', async () => {
-  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses\?limit/, () => json([{ id: '70', media_attachments: [], visibility: 'public', content: '<p>Read this</p>', created_at: new Date().toISOString() }]));
-  assert.equal((await engine().checkStatus({ channel: masto, text: 'Read this', since: since() })).status, 'unknown', 'no post: it may have been a media publish');
-  assert.equal((await engine().checkStatus({ channel: masto, since: since(), post: { text: 'Read this' } })).status, 'live');
-  for (const extra of [{ card: { url: 'https://example.com', title: 'x' } }, { quote: { state: 'accepted', quoted_status: { id: '1' } } }]) {
-    route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses\?limit/, () => json([{ id: '71', media_attachments: [], visibility: 'public', content: '<p>Read this <a href="https://example.com">https://example.com</a></p>', created_at: new Date().toISOString(), ...extra }]));
-    assert.equal((await engine().checkStatus({ channel: masto, since: since(), post: { text: 'Read this' } })).status, 'unknown', Object.keys(extra)[0]);
-  }
-  plc();
-  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.listRecords/, () => json({ records: [rec(tid(Date.now()), 'Hello')] }));
-  assert.equal((await engine().checkStatus({ channel: bsky, text: 'Hello', since: since() })).status, 'unknown', 'no post');
-  assert.equal((await engine().checkStatus({ channel: bsky, since: since(), post: { text: 'Hello' } })).status, 'live');
-  assert.equal(requests.filter((q) => q.method !== 'GET').length, 0, 'text lookups are read-only');
-});
-
 test('connect Mastodon: a token-exchange error that echoes the client secret does not return it', async () => {
   const e = engine();
   const start = await e.connectStart({ platform: 'mastodon', redirectUri: redirect('mastodon') });
@@ -1651,57 +1306,7 @@ test('connect Mastodon: a token-exchange error that echoes the client secret doe
 
 // ── Regressions from the eighth review ───────────────────────────────────────
 
-test('by text: links, rendering, the confirming window and X cards decide against live', async () => {
-  const masPage = (statuses) => route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses\?limit/, () => json(statuses.map((x) => ({ media_attachments: [], visibility: 'public', ...x }))));
-  // A recent post with an old link is not the post with a new one (nor one without).
-  masPage([{ id: '80', content: '<p>Read the update <a href="https://old.example">old.example</a></p>', created_at: new Date().toISOString() }]);
-  assert.equal((await engine().checkStatus({ channel: masto, since: since(), post: { text: 'Read the update https://new.example' } })).status, 'unknown');
-  assert.equal((await engine().checkStatus({ channel: masto, since: since(), post: { text: 'Read the update' } })).status, 'unknown', 'a near match, not exact');
-  // Postiz sends <strong> as Unicode bold: a plain post with the same words is not it.
-  masPage([{ id: '81', content: '<p>Hello there</p>', created_at: new Date().toISOString() }]);
-  assert.equal((await engine().checkStatus({ channel: masto, since: since(), post: { text: '<p><strong>Hello</strong> there</p>' } })).status, 'unknown');
-  // An identical post from just before `since` (inside the clock slack) does not confirm a later attempt.
-  const t0 = Date.now() - 10 * 60_000;
-  masPage([{ id: '82', content: '<p>Same words</p>', created_at: new Date(t0 - 30_000).toISOString() }]);
-  assert.equal((await engine().checkStatus({ channel: masto, since: t0, post: { text: 'Same words' } })).status, 'unknown');
-  masPage([{ id: '83', content: '<p>Same words</p>', created_at: new Date(t0 + 30_000).toISOString() }]);
-  assert.deepEqual(await engine().checkStatus({ channel: masto, since: t0, post: { text: 'Same words' } }), { status: 'live', externalId: '83' });
-  // X: a card, an article or a long-post body is not a plain tweet.
-  for (const extra of [{ card_uri: 'card://1' }, { article: { title: 't' } }, { note_tweet: { text: 'Hello and more' } }]) {
-    route(/GET https:\/\/api\.x\.com\/2\/users\/42\/tweets/, () => json({ data: [{ id: '90', text: 'Hello', created_at: new Date().toISOString(), ...extra }], meta: { result_count: 1 } }));
-    assert.equal((await engine().checkStatus({ channel: xch, since: since(), post: { text: 'Hello' } })).status, 'unknown', Object.keys(extra)[0]);
-  }
-  const fields = query(requests.filter((q) => /users\/42\/tweets/.test(q.url)).pop().url)['tweet.fields'];
-  for (const f of ['card_uri', 'article', 'note_tweet', 'attachments', 'referenced_tweets']) assert.ok(fields.split(',').includes(f), f);
-});
-
 // ── Regressions from the ninth review ────────────────────────────────────────
-
-test('by text: only the post\'s own plain text, public Mastodon statuses, Bluesky posts without facets; ineligible posts still count as near', async () => {
-  const masPage = (statuses) => route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses\?limit/, () => json(statuses.map((x) => ({ media_attachments: [], visibility: 'public', ...x }))));
-  const now = () => new Date().toISOString();
-  masPage([{ id: '1', content: '<p>Hello</p>', created_at: now() }]);
-  assert.equal((await engine().checkStatus({ channel: masto, text: 'Hello', since: since(), post: { text: 'Hello https://example.com' } })).status, 'unknown', 'text overriding a post with a link');
-  assert.equal((await engine().checkStatus({ channel: masto, post: { text: 'Hello' } })).status, 'unknown', 'no since');
-  for (const extra of [{ visibility: 'private' }, { spoiler_text: 'cw' }]) {
-    masPage([{ id: '2', content: '<p>Hello</p>', created_at: now(), ...extra }]);
-    assert.equal((await engine().checkStatus({ channel: masto, since: since(), post: { text: 'Hello' } })).status, 'unknown', JSON.stringify(extra));
-  }
-  // A photo captioned "Hello!" from just before since is a near match: the plain "Hello" is not "the only one".
-  masPage([{ id: '3', content: '<p>Hello</p>', created_at: now() }, { id: '4', content: '<p>Hello!</p>', created_at: new Date(Date.now() - 70_000).toISOString(), media_attachments: [{ id: 'm' }] }]);
-  assert.equal((await engine().checkStatus({ channel: masto, since: Date.now() - 30_000, post: { text: 'Hello' } })).status, 'unknown');
-  plc();
-  const record = rec(tid(Date.now()), 'Hello');
-  record.value.facets = [{ index: { byteStart: 0, byteEnd: 5 }, features: [{ $type: 'app.bsky.richtext.facet#link', uri: 'https://example.com' }] }];
-  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.listRecords/, () => json({ records: [record] }));
-  assert.equal((await engine().checkStatus({ channel: bsky, since: since(), post: { text: 'Hello' } })).status, 'unknown', 'a link facet');
-});
-
-test('X by text: formatted text is never confirmed (X restyles it again when posting)', async () => {
-  route(/GET https:\/\/api\.x\.com\/2\/users\/42\/tweets/, () => json({ data: [{ id: '95', text: 'Hello there', created_at: new Date().toISOString() }], meta: { result_count: 1 } }));
-  assert.equal((await engine().checkStatus({ channel: xch, since: since(), post: { text: '<p><strong>Hello</strong> there</p>' } })).status, 'unknown');
-  assert.equal((await engine().checkStatus({ channel: xch, since: since(), post: { text: 'Hello there' } })).status, 'live');
-});
 
 test('connect: a login that fails after the token exchange does not echo the new token', async () => {
   const e = engine();
@@ -1716,4 +1321,25 @@ test('connect: a login that fails after the token exchange does not echo the new
     assert.ok(!String(err.message).includes(fresh), err.message);
     return true;
   });
+});
+
+// ── No confirmation by text ─────────────────────────────────────────────────
+
+test('a lookup without an id is unknown on every platform, even when an identical post exists, and reads nothing', async () => {
+  const now = new Date().toISOString();
+  // Each platform's list holds a post with exactly this text, posted just now.
+  route(/GET https:\/\/social\.example\.org\/api\/v1\/accounts\/1099\/statuses/, () => json([{ id: '1', media_attachments: [], visibility: 'public', content: '<p>Hello</p>', created_at: now }]));
+  plc();
+  route(/GET https:\/\/bsky\.social\/xrpc\/com\.atproto\.repo\.listRecords/, () => json({ records: [rec('3kq', 'Hello', now)] }));
+  route(/GET https:\/\/api\.x\.com\/2\/users\/42\/tweets/, () => json({ data: [{ id: '2', text: 'Hello', created_at: now }], meta: { result_count: 1 } }));
+  route(/GET https:\/\/graph\.facebook\.com\/v[\d.]+\/(p1|ig1)\/(posts|media)/, () => json({ data: [{ id: '3', message: 'Hello', caption: 'Hello', created_time: now, timestamp: now }] }));
+  route(/GET https:\/\/api\.linkedin\.com\//, () => json({ elements: [{ id: '4', commentary: 'Hello' }] }));
+  const ig = { platform: 'instagram', externalId: 'ig1', tokens: { accessToken: 'a___b' } };
+  for (const channel of [masto, bsky, xch, fb, ig, li]) {
+    for (const req of [{ text: 'Hello', since: Date.now() - 60_000 }, { text: 'Hello' }, { text: 'Hello', since: Date.now() - 60_000, post: { text: 'Hello' } }, {}]) {
+      const r = await engine().checkStatus({ channel, ...req });
+      assert.deepEqual(r, { status: 'unknown', error: 'a post can be checked only by its externalId; without one, check it by hand' }, `${channel.platform} ${JSON.stringify(req)}`);
+    }
+  }
+  assert.equal(requests.length, 0, 'nothing is read: there is nothing a list could prove');
 });

@@ -93,10 +93,10 @@ export class Engine extends WorkerEntrypoint<Env> implements T.Engine {
     return call('continuePublish', r?.channel?.platform, () => continuePublish(this.env, req(r).channel, r.pending, keysOf(r.channel?.platform, r.app)), (v) => v.status, r?.app, r?.channel);
   }
 
-  checkStatus(r: { channel: T.ChannelRef; externalId?: string; text?: string; since?: number; post?: T.EnginePost; app?: T.AppCredentials }): Promise<T.StatusResult> {
+  checkStatus(r: { channel: T.ChannelRef; externalId?: string; text?: string; since?: number; app?: T.AppCredentials }): Promise<T.StatusResult> {
     return call('checkStatus', r?.channel?.platform, async () => {
       const keys = keysOf(req(r).channel?.platform, r.app);
-      return withEnv(keys, () => checkStatus(this.env, r.channel, r.externalId, r.text, r.since, r.post));
+      return withEnv(keys, () => checkStatus(this.env, r.channel, r.externalId));
     }, (v) => v.status, r?.app, r?.channel);
   }
 

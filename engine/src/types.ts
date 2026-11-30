@@ -68,9 +68,15 @@ export type PublishResult =
   | { status: 'failed'; error: string; code?: FailureCode }
   | { status: 'unclear'; error: string };
 
-/** `externalId` on `live` (added): the post's id when it was found by its text. */
+/**
+ * `live`: the platform returned the post by its id (and, for Facebook, it is published).
+ * `missing`: only X by id, from its documented not-found answer; the caller may post again.
+ * `unknown`: anything else, including every lookup without an id.
+ * (changed) `live` no longer has `externalId`: it was for a post found by its text, which the
+ * engine no longer does.
+ */
 export type StatusResult =
-  | { status: 'live'; url?: string; externalId?: string }
+  | { status: 'live'; url?: string }
   | { status: 'missing' }
   | { status: 'unknown'; error: string };
 
@@ -123,13 +129,12 @@ export interface Engine {
   continuePublish(req: { channel: ChannelRef; pending: string; app?: AppCredentials }): Promise<PublishResult>;
   /**
    * After an unclear failure: is the post live on the platform? Read-only. `app` (added).
-   * `post` (added): the post as it was passed to publish (its text is used when `text` is left
-   * out). By text the answer is live or unknown, never missing, and only a standalone text post
-   * (no media, link card, reply, quote or poll) is ever confirmed, and only with `post` showing
-   * that (not an X article or a Facebook story). `missing` comes only from X by externalId.
+   * (changed) Only `externalId` is looked up. `text` and `since` are still accepted but no longer
+   * used: without an id the answer is always `unknown` (a search by text cannot tell a post from
+   * another with the same words), so the caller checks such a post by hand.
    * See docs/engine.md#checking-a-post.
    */
-  checkStatus(req: { channel: ChannelRef; externalId?: string; text?: string; since?: number; post?: EnginePost; app?: AppCredentials }): Promise<StatusResult>;
+  checkStatus(req: { channel: ChannelRef; externalId?: string; text?: string; since?: number; app?: AppCredentials }): Promise<StatusResult>;
   /** Returns new tokens; the app re-encrypts and stores them. Throws EngineError "reconnect" when the platform has no refresh. `app` (added). */
   refreshToken(req: { channel: ChannelRef; app?: AppCredentials }): Promise<ChannelTokens>;
   /** First step of connecting an account. `app` (added): kept, sealed, in `context` for the later steps. */

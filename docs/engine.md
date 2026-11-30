@@ -43,7 +43,7 @@ The types are in [`engine/src/types.ts`](../engine/src/types.ts); copy them into
 | `validate({ platform, post })` | Checks a post against Postiz's rules for that platform: length (X counts links as 23), media count and types, settings. Offline. |
 | `publish({ channel, post })` | One publish attempt. Returns a `PublishResult`. |
 | `continuePublish({ channel, pending })` | Carries on a `pending` publish. Returns a `PublishResult`. |
-| `checkStatus({ channel, externalId?, text?, since?, post? })` | After an `unclear` result: is the post live? By `externalId`, or by looking for a plain-text `post` among the channel's posts since `since` (at most 7 days back). See [Checking a post](#checking-a-post). Read-only. |
+| `checkStatus({ channel, externalId? })` | After an `unclear` result: is the post live? Looked up by the post's own `externalId` only. See [Checking a post](#checking-a-post). Read-only. |
 | `refreshToken({ channel })` | The platform's token refresh. Returns the new `ChannelTokens`. |
 | `connectStart({ platform, redirectUri })` | First step of connecting a channel. |
 | `connectStep({ platform, redirectUri, context, answer })` | The next step, given the answer to the previous one. |
@@ -103,28 +103,20 @@ X articles (`post_type: article`) need `article_status: published`. Postiz creat
 
 ### Checking a post
 
-`missing` tells the caller the post is **not** live, so the caller may post it again. The engine answers `missing` only with proof; everything else is `unknown`, and the caller should check again later or look by hand.
+`missing` tells the caller the post is **not** live, so the caller may post it again. `live` tells it the post is up. The engine answers either only with proof from the post's own id; everything else is `unknown`, and the caller checks the post by hand.
 
-By `externalId`, `missing` comes only from a single-post endpoint's documented not-found answer, received directly (no redirect) with a JSON media type:
+A post is looked up **only by its `externalId`**. Without one (an `unclear` publish that returned no id), the answer is always `unknown`: a search by text cannot tell a post from another one with the same words (platforms restyle text, links and mentions, and an account may post the same caption twice), so it can prove neither that the post is live nor that it is not. `text` and `since` are accepted for compatibility and not used.
+
+By `externalId`, every answer is received directly (no redirect) with a JSON media type:
 
 | Platform | Endpoint | `missing` only for | Otherwise |
 |---|---|---|---|
-| Mastodon | `GET /api/v1/statuses/:id` | never: Mastodon answers the same `404` for a deleted status and for one the token may not see (another account's private status), and an id does not say whose status it is. Check by text instead | `live` if the status with that id comes back |
+| Mastodon | `GET /api/v1/statuses/:id` | never: Mastodon answers the same `404` for a deleted status and for one the token may not see (another account's private status), and an id does not say whose status it is | `live` if the status with that id comes back |
 | Bluesky | `com.atproto.repo.getRecord` on the account's PDS | never: `RecordNotFound` says the record is not on that server now, not where an unclear write went (an account can move to another PDS between the publish and the check) | `live` if the record with that URI comes back |
 | X | `GET /2/tweets/:id` (signed and sent by the engine itself, so status and media type are checked) | a direct `200` whose body is only `errors`: exactly one `resource-not-found` problem (`api.twitter.com` or `api.x.com` URI) for that tweet id, and nothing else (no `data`, no top-level error, title or detail) | `live` if the tweet with that id comes back |
 | Facebook, Instagram, LinkedIn | the post by id | never: their not-found errors also cover posts the token cannot read (Graph code 100: "does not exist, cannot be loaded due to missing permissions") | `live` if the post with that id comes back; on Facebook only if it is published (`is_published` for a Page post; for a video or Reel, `published` and a complete publishing phase, since a Reel has its id from upload) |
 
-By `text` (posts since `since`, at most 7 days back), the answer is `live` or `unknown`, **never `missing`**. What a platform shows is not always the text that was sent (mentions, link text, styling), so finding no match proves nothing. Look for the post by `externalId` whenever there is one.
-
-The engine reads one bounded list (Bluesky: up to 3 pages). The answer is `live` (with the post's `externalId`) only when all of these hold:
-
-- the post is plain text, given as `post` with `since`: no link (links change on the way: X shortens them, Mastodon abbreviates them) and no markup (Postiz and the providers restyle it, e.g. `<strong>` as Unicode bold), and `text`, if given, is the post's own text;
-- exactly one eligible post from `since` on (never from before it) matches the text exactly, and no other post since `since` less a minute of clock slack, eligible or not, comes near it (the same letters and digits after Unicode compatibility folding, ignoring case and punctuation, or either text containing the other);
-- the list covers everything since `since`, so no second match can be further on: no next page (Mastodon: fewer than 40 posts and no `Link` with `rel="next"`, the header parsed as RFC 8288; Facebook, Instagram: no `paging.next`; X: no `next_token`), or the list, in the API's own order, reaches past the window;
-- the answer is a direct `200` with a JSON media type, not an error envelope, and every entry has the fields the engine needs (id, text, an ISO 8601 time);
-- it is a standalone text post, and so is the candidate. By text the engine confirms only posts without media, link cards, replies, quotes or polls: a candidate with any of those (Facebook attachments; X `attachments`, `referenced_tweets`, `card_uri`, `article` or `note_tweet`; a Mastodon reply, media, poll, link card, quote, content warning or non-public status; a Bluesky `reply`, `embed` or `facets`) is never taken for it, and a post with media is `unknown` by text. Every platform needs `post` to say so (without it, a caption match could be a text post standing in for a media publish): on X not an article, on Facebook not a story or link post. A Mastodon candidate with a link card or a quote is not plain either. Instagram posts always carry media, so Instagram is never confirmed by text.
-
-Bluesky: the engine resolves the account's DID to its current PDS (`did:plc` through `plc.directory`, `did:web` through its domain) and reads from that server, because the SDK writes to the PDS named in the DID document, which may not be the server the account logs in through. The DID document must pass the SDK's own checks (`isValidDidDoc`, `getPdsEndpoint`) and name exactly one public `https` PDS, else the answer is `unknown`. By text, a record is in the window by its `createdAt`, which the engine set when it published. The repository lists records by key, newest first, and Postiz creates posts without a key, so the PDS gives each a TID of its own clock at write time: once a page reaches a key an hour older than the window, no other match can follow. The PDS's `Date` header must be within 10 minutes of the engine's clock for that, else the answer is `unknown`. Bluesky lookups never follow a redirect. Reposts are not in the account's repository.
+Bluesky: the engine resolves the account's DID to its current PDS (`did:plc` through `plc.directory`, `did:web` through its domain) and reads from that server, because the SDK writes to the PDS named in the DID document, which may not be the server the account logs in through. The DID document must pass the SDK's own checks (`isValidDidDoc`, `getPdsEndpoint`) and name exactly one public `https` PDS, else the answer is `unknown`. Bluesky lookups never follow a redirect.
 
 An `unknown` answer's `error` is fixed text: the platform and the HTTP status (`"mastodon lookup failed (HTTP 500)"`), never what the platform said, so nothing the platform echoes (a token, say) comes back.
 
@@ -208,12 +200,12 @@ The first version of this interface could not express everything the providers d
 1. `PublishResult` gains `{ status: 'pending'; pending; retryAfterMs }`, and the engine gains `continuePublish`. A `pending` blob must be continued at most once (see [Sealed state](#sealed-state)). Postiz's providers publish in two phases (upload, then create once the platform has processed the media); a video can take minutes, longer than one call should wait. Text and image posts still finish within the one `publish` call.
 2. `failed` gains an optional `code`, so the caller can tell "refresh the token and try again" from "reconnect" from "the post was refused".
 3. `published` gains an optional `warning` (Postiz's `PublishedWithError`).
-4. `StatusResult` `live` gains an optional `externalId`, for a post found by its text.
+4. ~~`StatusResult` `live` gains an optional `externalId`, for a post found by its text.~~ Removed with lookups by text (change 9).
 5. `EngineMedia` gains an optional `thumbnail` (video covers).
 6. `redirectUri` must end in `/integrations/social/<platform>`.
 7. `fetchMetrics` throws `EngineError` `not_supported` for platforms without metrics.
 8. `AppCredentials` (`{ clientId, clientSecret }`), and an optional `app?: AppCredentials` on `publish`, `continuePublish`, `checkStatus`, `refreshToken`, `connectStart`, `connectStep` and `fetchMetrics`: a per-call developer app (see [Per-call app credentials](#per-call-app-credentials)).
-9. `checkStatus` gains an optional `post` (the post as given to `publish`), which tells the engine whether the post is a standalone text post it may confirm by text (see [Checking a post](#checking-a-post)); without it, every platform answers `unknown` by text. Also, `missing` now comes only from X by `externalId`: by text, and for Mastodon, Bluesky, Facebook, Instagram and LinkedIn by id, the answer is `live` or `unknown`.
+9. `checkStatus` looks a post up only by its `externalId`. `text` and `since` are still accepted but unused: without an id the answer is always `unknown`. `missing` comes only from X by id; Mastodon, Bluesky, Facebook, Instagram and LinkedIn by id answer `live` or `unknown`. `live` no longer carries `externalId`.
 
 ## Deploy
 
