@@ -1,9 +1,10 @@
 // The engine's platforms: the self-host edition's Postiz providers plus
-// Bluesky, Mastodon (any server) and LinkedIn, all vendored unmodified.
+// Bluesky, Mastodon (any server), LinkedIn and Threads, all vendored unmodified.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { BlueskyProvider } from '@gitroom/nestjs-libraries/integrations/social/bluesky.provider';
 import { MastodonCustomProvider } from '@gitroom/nestjs-libraries/integrations/social/mastodon.custom.provider';
 import { LinkedinProvider } from '@gitroom/nestjs-libraries/integrations/social/linkedin.provider';
+import { ThreadsProvider } from '@gitroom/nestjs-libraries/integrations/social/threads.provider';
 import { configured, provider, registerAppKeys, registerProviders, type SocialProvider } from '../../src/platforms';
 import type { PublishAccount } from '../../src/platforms/publish';
 import { EngineError, remember, taint } from './errors';
@@ -14,15 +15,17 @@ registerProviders({
   bluesky: () => new BlueskyProvider() as unknown as SocialProvider,
   mastodon: () => new MastodonCustomProvider() as unknown as SocialProvider,
   linkedin: () => new LinkedinProvider() as unknown as SocialProvider,
+  threads: () => new ThreadsProvider() as unknown as SocialProvider,
 });
-registerAppKeys({ linkedin: ['LINKEDIN_CLIENT_ID', 'LINKEDIN_CLIENT_SECRET'] });
+// Threads has its own app id and secret (Meta's "Threads" use case), not the Facebook app's.
+registerAppKeys({ linkedin: ['LINKEDIN_CLIENT_ID', 'LINKEDIN_CLIENT_SECRET'], threads: ['THREADS_APP_ID', 'THREADS_APP_SECRET'] });
 
 // Workers cannot reach private networks, so Postiz's DNS-pinning SSRF guard
 // (Node-only) is off; the engine checks user-supplied server addresses itself
 // (publicHost below).
 process.env.DISABLE_SSRF_PROTECTION = 'true';
 
-export const ENGINE_PLATFORMS: Platform[] = ['bluesky', 'mastodon', 'x', 'linkedin', 'facebook', 'instagram'];
+export const ENGINE_PLATFORMS: Platform[] = ['bluesky', 'mastodon', 'x', 'linkedin', 'facebook', 'instagram', 'threads'];
 
 export function platformOf(value: unknown): Platform {
   if (typeof value !== 'string' || !(ENGINE_PLATFORMS as string[]).includes(value)) {
@@ -169,6 +172,8 @@ export function harmlessWrite(method: string, u: URL, body: string): boolean {
       } catch {}
     }
   }
+  // Threads: a container (text, media, carousel item or carousel) is invisible until threads_publish
+  if (host === 'graph.threads.net' && /^\/v[\d.]+\/(\d+|me)\/threads$/.test(path)) return true;
   return false;
 }
 
@@ -294,7 +299,8 @@ async function rememberIssued(u: URL, res: Response) {
   // Token endpoints only (not, say, a media file whose path happens to contain "session"):
   // AT Protocol sessions and service auth, OAuth token exchanges; and Graph's Page listings, which
   // carry each Page's token.
-  const issuing = /^com\.atproto\.server\.(createSession|refreshSession|getServiceAuth)$/.test(last) || /^(token|access_?token|accessToken)$/i.test(last) || /\/oauth\//i.test(u.pathname);
+  // Threads refreshes its long-lived token at /refresh_access_token.
+  const issuing = /^com\.atproto\.server\.(createSession|refreshSession|getServiceAuth)$/.test(last) || /^(token|access_?token|accessToken|refresh_access_token)$/i.test(last) || /\/oauth\//i.test(u.pathname);
   const pages = graph && last === 'accounts';
   if (!issuing && !pages) return;
   // Page listings run larger than token answers (a picture per Page): up to 1 MB.
@@ -310,10 +316,11 @@ async function rememberIssued(u: URL, res: Response) {
 
 /**
  * A provider's structured error code, never its text: Graph's numeric `error.code` and `error_subcode`
- * (Graph hosts only), or an AT Protocol error name (XRPC paths only).
+ * (Graph hosts and Threads only), or an AT Protocol error name (XRPC paths only).
  */
 async function providerCode(u: URL, res: Response): Promise<{ code?: string | number; subcode?: number }> {
-  const graph = u.hostname === 'graph.facebook.com' || u.hostname === 'graph.instagram.com';
+  // Threads answers errors in Graph's shape, with Graph's codes.
+  const graph = u.hostname === 'graph.facebook.com' || u.hostname === 'graph.instagram.com' || u.hostname === 'graph.threads.net';
   const xrpc = u.pathname.startsWith('/xrpc/');
   if (!graph && !xrpc) return {};
   const { body } = await readJson(res);

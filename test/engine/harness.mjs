@@ -82,6 +82,8 @@ process.env.FACEBOOK_APP_ID = 'test-fb-app';
 process.env.FACEBOOK_APP_SECRET = 'test-fb-secret';
 process.env.LINKEDIN_CLIENT_ID = 'test-li-id';
 process.env.LINKEDIN_CLIENT_SECRET = 'test-li-secret';
+process.env.THREADS_APP_ID = '7700112233';
+process.env.THREADS_APP_SECRET = 'test-th-secret';
 export const env = {
   ENGINE_SECRET: 'test-engine-secret-0123456789abcdef0123456789',
   X_API_KEY: process.env.X_API_KEY,
@@ -90,6 +92,8 @@ export const env = {
   FACEBOOK_APP_SECRET: process.env.FACEBOOK_APP_SECRET,
   LINKEDIN_CLIENT_ID: process.env.LINKEDIN_CLIENT_ID,
   LINKEDIN_CLIENT_SECRET: process.env.LINKEDIN_CLIENT_SECRET,
+  THREADS_APP_ID: process.env.THREADS_APP_ID,
+  THREADS_APP_SECRET: process.env.THREADS_APP_SECRET,
 };
 
 /** Bundles engine/src/index.ts and imports it. Returns the module and a fresh Engine. */
@@ -106,6 +110,8 @@ export async function loadEngine() {
     logLevel: 'error',
     tsconfig: join(REPO, 'tsconfig.json'),
     banner: { js: "import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);" },
+    // Postiz's retry sleeps (5 s each) are skipped; see timer-stub.mjs.
+    plugins: [{ name: 'no-sleep', setup: (b) => b.onResolve({ filter: /^@gitroom\/helpers\/utils\/timer$/ }, () => ({ path: join(REPO, 'test', 'engine', 'timer-stub.mjs') })) }],
     alias: {
       'cloudflare:workers': join(REPO, 'test', 'engine', 'workers-stub.mjs'),
       '@prisma/client': shim('prisma-client.ts'),

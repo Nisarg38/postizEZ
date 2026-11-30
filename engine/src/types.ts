@@ -3,7 +3,7 @@
 // Additions to the first version of this interface are marked "(added)"; see
 // docs/engine.md#api-changes for why each one exists.
 
-export type Platform = 'bluesky' | 'mastodon' | 'x' | 'linkedin' | 'facebook' | 'instagram';
+export type Platform = 'bluesky' | 'mastodon' | 'x' | 'linkedin' | 'facebook' | 'instagram' | 'threads';
 
 /** Decrypted channel credentials, passed in per call and never kept by the engine. */
 export type ChannelTokens = {
@@ -24,7 +24,8 @@ export type ChannelRef = { platform: Platform; externalId: string; tokens: Chann
 /**
  * (added) A developer app's keys for one call, instead of the engine's own
  * secrets: for X the API key and secret, for LinkedIn the client id and
- * secret, for Facebook and Instagram the Meta app id and secret. Optional on
+ * secret, for Facebook and Instagram the Meta app id and secret, for Threads
+ * the Threads app id and secret (Meta shows them separately). Optional on
  * every method that uses app keys; without it the engine's secrets are used.
  * Bluesky and Mastodon use no app keys and refuse it. The secret is never
  * logged or returned; in a connect it travels only inside the sealed context.
@@ -116,6 +117,7 @@ export type PostMetrics = { likes: number; comments: number };
 //   app-password form (Bluesky)           form -> done
 //   instance, then redirect (Mastodon)    form -> redirect -> done
 //   sign-in, then page pick (Meta)        redirect -> choose -> done
+//   OAuth redirect (Threads)              redirect -> done
 
 export type FormField = { name: string; label: string; type: 'text' | 'password' | 'url'; required?: boolean; help?: string };
 

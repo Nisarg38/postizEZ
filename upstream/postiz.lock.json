@@ -9,11 +9,13 @@
     "reddit",
     "bluesky",
     "mastodon.custom",
-    "linkedin"
+    "linkedin",
+    "threads"
   ],
   "engineOnly": [
     "bluesky",
     "mastodon.custom",
-    "linkedin"
+    "linkedin",
+    "threads"
   ]
 }
