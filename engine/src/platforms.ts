@@ -132,6 +132,8 @@ export const diffSent = (now: Sent, before: Sent): Sent => ({
 
 /** The current call's last refusal, if it saw one. */
 export const lastSignal = (): Signal | undefined => sent.getStore()?.signal;
+/** How many requests the current call has made (for the log line of a failed call). */
+export const requestCount = (): number => sent.getStore()?.requests ?? 0;
 
 export const tracked = <T>(fn: (s: Sent) => Promise<T>) => {
   const s = newSent();
