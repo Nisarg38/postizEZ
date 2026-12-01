@@ -137,6 +137,40 @@ test('connect X: OAuth redirect, then done (OAuth 1.0a)', async () => {
   assert.deepEqual(done.step.account, { externalId: '42', name: 'Tester', username: 'tester', picture: 'https://pbs.example.com/a.jpg' });
 });
 
+test('connect X: a 5xx on the token exchange is asked again, then through the other host name', async () => {
+  const e = engine();
+  route(/POST https:\/\/api\.twitter\.com\/oauth\/request_token/, () => text('oauth_token=req-token&oauth_token_secret=req-secret&oauth_callback_confirmed=true'));
+  const start = await e.connectStart({ platform: 'x', redirectUri: redirect('x') });
+  const asked = [];
+  route(/POST https:\/\/api\.(twitter|x)\.com\/oauth\/access_token/, (r) => {
+    asked.push(new URL(r.url).hostname);
+    return asked.length < 3 ? text('{"errors":[{"message":"Internal error","code":131}]}', 500) : text('oauth_token=user-token&oauth_token_secret=user-secret&user_id=42&screen_name=tester');
+  });
+  route(/GET https:\/\/api\.(twitter|x)\.com\/2\/users\/me/, () => json({ data: { id: '42', name: 'Tester', username: 'tester', profile_image_url: 'https://pbs.example.com/a.jpg', verified: false } }));
+  const done = await e.connectStep({ platform: 'x', redirectUri: redirect('x'), context: start.context, answer: { oauth_token: 'req-token', oauth_verifier: 'verifier' } });
+  assert.deepEqual(asked, ['api.twitter.com', 'api.twitter.com', 'api.x.com']);
+  assert.equal(done.step.kind, 'done');
+  assert.deepEqual(done.step.tokens, { accessToken: 'user-token:user-secret' });
+});
+
+test('a failed sign-in logs the plain words of the refusal, and nothing token-like from it', async () => {
+  const lines = [];
+  const write = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (chunk, ...rest) => (String(chunk).startsWith('engine ') ? (lines.push(String(chunk).trim()), true) : write(chunk, ...rest));
+  try {
+    const e = engine();
+    route(/POST https:\/\/api\.twitter\.com\/oauth\/request_token/, () => text('oauth_token=req-token&oauth_token_secret=req-secret&oauth_callback_confirmed=true'));
+    const start = await e.connectStart({ platform: 'x', redirectUri: redirect('x') });
+    route(/POST https:\/\/api\.(twitter|x)\.com\/oauth\/access_token/, () => text('Error processing your OAuth request: Invalid oauth_verifier parameter sEcReTtOkEn123 abcdef0123456789abcdef', 401));
+    await rejects(e.connectStep({ platform: 'x', redirectUri: redirect('x'), context: start.context, answer: { oauth_token: 'req-token', oauth_verifier: 'verifier' } }), 'platform');
+  } finally {
+    process.stdout.write = write;
+  }
+  const line = lines.at(-1);
+  assert.match(line, /:http401:.*:n1:api\.twitter\.com_oauth_access_token:w\.Error_processing_your_request_Invalid_parameter:/);
+  assert.doesNotMatch(line, /sEcReT|abcdef0123|verifier_/);
+});
+
 test('connect LinkedIn: OAuth redirect, then done with a refresh token', async () => {
   const e = engine();
   const start = await e.connectStart({ platform: 'linkedin', redirectUri: redirect('linkedin') });

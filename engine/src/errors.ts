@@ -188,5 +188,5 @@ for (const m of ['log', 'info', 'warn', 'error', 'debug', 'trace'] as const) (co
 /** One line per call: method, platform, outcome. Nothing else, ever. */
 export function log(method: string, platform: string, outcome: string) {
   const safe = (s: string, max = 40) => String(s).replace(/[^\w:.-]/g, '').slice(0, max);
-  out(`engine ${safe(method)} ${safe(platform)} ${safe(outcome, 220)}`);
+  out(`engine ${safe(method)} ${safe(platform)} ${safe(outcome, 300)}`);
 }

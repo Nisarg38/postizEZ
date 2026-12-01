@@ -8,7 +8,7 @@ import { ThreadsProvider } from '@gitroom/nestjs-libraries/integrations/social/t
 import { configured, provider, registerAppKeys, registerProviders, type SocialProvider } from '../../src/platforms';
 import type { PublishAccount } from '../../src/platforms/publish';
 import { EngineError, remember, taint } from './errors';
-import type { Signal } from './reasons';
+import { wordsOf, type Signal } from './reasons';
 import type { ChannelRef, Platform } from './types';
 
 registerProviders({
@@ -238,7 +238,10 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   await rememberIssued(u, res);
   // The structured code is read from 4xx answers only (status alone decides 3xx, 408 and 5xx), from the provider it belongs to.
   const code = s && res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429 ? await providerCode(u, res) : {};
-  if (s && !res.ok) s.signal = { status: res.status, ...code, at: `${u.hostname}${u.pathname}` };
+  if (s && !res.ok) {
+    const said = await readJson(res);
+    s.signal = { status: res.status, ...code, at: `${u.hostname}${u.pathname}`, words: wordsOf(said.text ?? (said.body === undefined ? '' : JSON.stringify(said.body))) };
+  }
   if (s && publishing) {
     if (res.status >= 500 || res.status === 408 || (res.status >= 300 && res.status < 400)) {
       s.doubtfulWrites++;

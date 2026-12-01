@@ -57,7 +57,16 @@ export async function xAuthUrl(env: Env, callback: string): Promise<{ url: strin
 /** Step 2: the approval is exchanged for the account's tokens, and its profile is read. Same shape as Postiz's authenticate. */
 export async function xAuthenticate(env: Env, verifier: string, codeVerifier: string) {
   const [requestToken, requestSecret = ''] = codeVerifier.split(':');
-  const form = new URLSearchParams(await accepted(await signed(env, 'POST', `${HOST}/oauth/access_token`, { oauth_token: requestToken, oauth_verifier: verifier }, requestSecret)));
+  // X has answered this exchange with HTTP 500 for genuine approvals. A 5xx leaves the approval unused, so
+  // it is asked again: after a pause, then once more through X's other host name.
+  let res: Response | undefined;
+  for (const [host, pause] of [[HOST, 0], [HOST, 1200], ['https://api.x.com', 2500]] as const) {
+    if (pause) await new Promise((ok) => setTimeout(ok, pause));
+    res = await signed(env, 'POST', `${host}/oauth/access_token`, { oauth_token: requestToken, oauth_verifier: verifier }, requestSecret);
+    if (res.status < 500) break;
+    await res.body?.cancel().catch(() => {});
+  }
+  const form = new URLSearchParams(await accepted(res!));
   const token = form.get('oauth_token');
   const secret = form.get('oauth_token_secret');
   if (!token || !secret) throw new Error('x did not issue an access token');
