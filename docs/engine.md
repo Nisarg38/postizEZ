@@ -89,6 +89,8 @@ How Postiz's errors map, in this order:
 7. A network error before any publishing request → `retry/network`.
 8. `BadBody` → `failed/bad_body`.
 
+A provider that reports the post done without its id (say, a publishing write answered without one) gives `unclear`: the post may be live, but there is no id to return.
+
 A failure after an earlier step already published part of the post (say, the first of two Facebook stories) is `unclear`, never `failed`. If that failure is a rate limit, the result is `pending` instead.
 
 To tell these cases apart, the engine counts each call's requests per provider step. A write counts as *publishing* unless it matches a known harmless endpoint, by parsed host and path (`harmlessWrite` in `engine/src/platforms.ts`). Harmless endpoints are:
@@ -97,7 +99,7 @@ To tell these cases apart, the engine counts each call's requests per provider s
 - media uploads and LinkedIn's upload registration
 - unpublished Facebook photos
 - Instagram containers, which stay invisible until `media_publish`
-- Threads containers (text, media, carousel items and carousels), which stay invisible until `threads_publish`
+- Threads containers (text, media, carousel items and carousels), which stay invisible until `threads_publish`, unless the request asks for `auto_publish_text`
 - a Facebook Reel's `start` and its cover
 
 Unknown writes count as publishing, which errs towards `unclear`. A publishing write that went through in the first step (for example a Facebook Reel's `finish`) marks the post as partly live, so a later failure is never `retry`. X's media uploads go through `node:https` and are not counted; they don't publish anything, and X's creates go through `fetch` and are counted.
@@ -138,7 +140,7 @@ Each step is a `redirect`, a `form`, a `choose` (pick one), or `done` with the t
 
 After a `redirect`, the platform sends the browser back to `redirectUri`; pass its query parameters as `answer`. After a `form`, pass the submitted values by field name; after a `choose`, `{ choice: <option id> }`. A bad answer returns the same step with `error` set.
 
-`redirectUri` must be `https://<your app>/integrations/social/<platform>` (Postiz builds each platform's redirect from the part before `/integrations/social/`), with no query string, and must be registered in the platform app. `http://` is accepted only for `localhost`.
+`redirectUri` must be `https://<your app>/integrations/social/<platform>` (Postiz builds each platform's redirect from the part before `/integrations/social/`), with no query string, and must be registered in the platform app. `http://` is accepted only for `localhost`, and never for Threads (Postiz would route a non-https callback through a third-party redirector).
 
 Mastodon: the engine registers an app on the person's server during the first step. The server name must be a public host name (no IP addresses, ports or internal names). Workers cannot reach private networks in any case.
 
@@ -258,7 +260,7 @@ Threads is a separate Meta product with its own app id and secret: in the Meta a
 - Register `https://<your app>/integrations/social/threads` as a **Redirect Callback URL** (and, if asked, the uninstall and delete callbacks).
 - Postiz asks for `threads_basic`, `threads_content_publish`, `threads_manage_replies` and `threads_manage_insights`; add all four to the use case. In development mode only the app's Threads testers can connect (each accepts the invite under Threads → Settings → Account → Website permissions); anyone else needs App Review for each permission.
 
-Postiz's Threads provider sends a file as a video when its URL contains `.mp4` and as an image otherwise, so the engine refuses a video whose URL lacks `.mp4` and an image whose URL has it (`invalid`, before anything is sent). Up to 20 items make a carousel; text is up to 500 characters. Only the first post is published: Threads replies (`thread` in the self-host edition) are not part of the engine's API.
+Postiz's Threads provider sends a file as a video when its URL contains `.mp4` and as an image otherwise, so the engine refuses a video whose URL lacks `.mp4` and an image whose URL has it (`invalid`, before anything is sent). A Threads channel's `externalId` must be its numeric user id (Postiz puts it into request paths). Up to 20 items make a carousel; text is up to 500 characters. Only the first post is published: Threads replies (`thread` in the self-host edition) are not part of the engine's API.
 
 The Threads token lasts 60 days and can be refreshed once it is a day old. Call `refreshToken` before `expiresAt`: an expired token cannot be refreshed, and the channel must reconnect.
 

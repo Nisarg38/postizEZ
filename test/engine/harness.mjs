@@ -96,13 +96,13 @@ export const env = {
   THREADS_APP_SECRET: process.env.THREADS_APP_SECRET,
 };
 
-/** Bundles engine/src/index.ts and imports it. Returns the module and a fresh Engine. */
-export async function loadEngine() {
+/** Bundles engine/src/index.ts (or another engine module) and imports it. Returns the module and a fresh Engine. */
+export async function loadEngine(entry = 'index.ts') {
   const dir = mkdtempSync(join(tmpdir(), 'postizez-engine-'));
   const outfile = join(dir, 'engine.mjs');
   const shim = (f) => join(REPO, 'upstream', 'shims', f);
   await build({
-    entryPoints: [join(REPO, 'engine', 'src', 'index.ts')],
+    entryPoints: [join(REPO, 'engine', 'src', entry)],
     bundle: true,
     platform: 'node',
     format: 'esm',

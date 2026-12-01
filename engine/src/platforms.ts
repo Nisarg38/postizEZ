@@ -72,6 +72,8 @@ export function accountOf(ch: ChannelRef): PublishAccount {
     if (at > 0) internalId = internalId.slice(0, at);
     customInstanceDetails = JSON.stringify({ instanceUrl: `https://${host}` });
   }
+  // Threads: Postiz puts the account id into its request paths; only a numeric id can't change them.
+  if (platform === 'threads' && !/^\d{1,32}$/.test(ch.externalId)) throw new EngineError('invalid', 'a Threads channel needs its numeric Threads user id as externalId');
   if (platform === 'bluesky') {
     const service = blueskyService(extra.service);
     if (!service || !extra.identifier || !extra.appPassword) {
@@ -173,7 +175,8 @@ export function harmlessWrite(method: string, u: URL, body: string): boolean {
     }
   }
   // Threads: a container (text, media, carousel item or carousel) is invisible until threads_publish
-  if (host === 'graph.threads.net' && /^\/v[\d.]+\/(\d+|me)\/threads$/.test(path)) return true;
+  // (unless it asks to go live at once: auto_publish_text, in the query or a form body).
+  if (host === 'graph.threads.net' && /^\/v[\d.]+\/(\d+|me)\/threads$/.test(path)) return !q.has('auto_publish_text') && !/(^|[&"\s])auto_publish_text\b/.test(body);
   return false;
 }
 
@@ -214,7 +217,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   const method = req.method.toUpperCase();
   const write = !['GET', 'HEAD', 'OPTIONS'].includes(method);
   const u = new URL(req.url);
-  const meta = u.hostname === 'graph.facebook.com' || u.hostname === 'graph.instagram.com';
+  const meta = u.hostname === 'graph.facebook.com' || u.hostname === 'graph.instagram.com' || u.hostname === 'graph.threads.net';
   const publishing = !!s && write && !harmlessWrite(method, u, meta ? await req.clone().text().catch(() => '') : '');
   if (s) s.requests++;
   if (s && publishing) {

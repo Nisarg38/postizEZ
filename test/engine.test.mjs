@@ -1990,3 +1990,22 @@ test('per-call app: a Threads connect and publish use the call\'s Threads app, a
   });
   assert.equal((await e.publish({ channel: th, post: { text: 'hi' }, app: { clientId: 'abc', clientSecret: app.clientSecret } })).code, 'invalid', 'a Threads app id is numeric');
 });
+
+test('Threads review fixes: response_type on the login, https callbacks only, numeric ids, no id is not published', async () => {
+  const e = engine();
+  const start = await e.connectStart({ platform: 'threads', redirectUri: redirect('threads') });
+  assert.equal(query(start.step.url).response_type, 'code');
+  // Postiz would send a non-https callback through a third-party redirector.
+  await rejects(e.connectStart({ platform: 'threads', redirectUri: 'http://localhost:8787/integrations/social/threads' }), 'invalid');
+  assert.equal((await e.publish({ channel: { ...th, externalId: '1789/threads?auto_publish_text=true&x=' }, post: { text: 'hi' } })).code, 'invalid');
+  assert.equal((await e.publish({ channel: { ...th, externalId: 'me' }, post: { text: 'hi' } })).code, 'invalid');
+  assert.equal(requests.length, 0);
+  // threads_publish answered 200 without an id: the post may be live, but it cannot be named.
+  route(new RegExp(`POST ${TH}/v1\\.0/1789/threads$`), () => json({ id: 'c5' }));
+  route(new RegExp(`GET ${TH}/v1\\.0/c5\\?fields=status`), () => json({ status: 'FINISHED' }));
+  route(new RegExp(`POST ${TH}/v1\\.0/1789/threads_publish`), () => json({}));
+  route(new RegExp(`GET ${TH}/v1\\.0/undefined\\?`), () => json({ error: { message: 'no', code: 100 } }, 400));
+  const r = await e.publish({ channel: th, post: { text: 'hi' } });
+  assert.equal(r.status, 'unclear');
+  assert.equal(requests.filter((x) => /threads_publish/.test(x.url)).length, 1);
+});

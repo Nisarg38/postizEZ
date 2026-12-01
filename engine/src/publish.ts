@@ -109,7 +109,7 @@ async function settle(
   env: Env, channel: ChannelRef, a: PublishAccount, res: PostResponse, sent: Sent,
   o: { note?: string; continuing?: boolean; wrote?: boolean; keys?: Keys }
 ): Promise<PublishResult> {
-  if (res.status !== 'pending') return published(a.platform, res.postId, res.releaseURL, o.note);
+  if (res.status !== 'pending') return finished(a.platform, res.postId, res.releaseURL, o.note);
   let data = res.pendingData;
   // A publishing write in the first step already went through (e.g. a Facebook Reel's finish): part is live.
   let wrote = !!o.wrote || sent.okPublishWrites > 0;
@@ -130,7 +130,7 @@ async function settle(
       if (wrote && c.status === 'failed') return { status: 'unclear', error: say.partlyLive(a.platform, diffSent(sent, before).signal), reason: c.reason };
       return c;
     }
-    if (r.status === 'completed') return published(a.platform, r.postId, r.releaseURL, o.note);
+    if (r.status === 'completed') return finished(a.platform, r.postId, r.releaseURL, o.note);
     if (sent.okPublishWrites > before.okPublishWrites) wrote = true;
     const progressed = JSON.stringify(r.pendingData) !== JSON.stringify(data);
     data = r.pendingData;
@@ -157,6 +157,16 @@ function noteOf(platform: string, note: string): string {
   return text;
 }
 const isFixedNote = (platform: string, note: string) => NOTES.some(([, t]) => t(platform) === note) || note === `the post is live on ${platform}, but a follow-up step failed`;
+
+/**
+ * A provider's "done": published only with the post's id. Without one (the platform answered the publishing
+ * write without an id, say), the post may be live but cannot be named: unclear, never an id of "undefined".
+ */
+function finished(platform: string, postId: unknown, url: string | undefined, warning?: string): PublishResult {
+  const id = typeof postId === 'number' && Number.isFinite(postId) ? String(postId) : typeof postId === 'string' ? postId.trim() : '';
+  if (!id || id === 'undefined' || id === 'null') return { status: 'unclear', error: say.unclear(platform), reason: 'unknown' };
+  return published(platform, id, url, warning);
+}
 
 const published = (platform: string, postId: string, url: string | undefined, warning?: string, reason: Reason = 'unknown'): PublishResult => ({
   status: 'published',
