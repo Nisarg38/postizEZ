@@ -5,6 +5,7 @@
 // every real approval. The three calls below are the ones that are known to work: api.twitter.com, every
 // OAuth parameter in the Authorization header, nothing else. The tokens they return are the same kind
 // Postiz stores ("<token>:<secret>") and publishes with.
+import { TwitterApi } from 'twitter-api-v2';
 import { scoped } from './appkeys';
 import { EngineError } from './errors';
 
@@ -84,3 +85,63 @@ export async function xAuthenticate(env: Env, verifier: string, codeVerifier: st
     username: d.username,
   };
 }
+
+// ── OAuth 2.0 ────────────────────────────────────────────────────────────────
+//
+// From a Worker, X answers the OAuth 1.0a token exchange above with HTTP 500 for every genuine approval
+// (the same approval is accepted from a server outside Cloudflare; a made-up one gets a clean 401 from
+// both). X's OAuth 2.0 token endpoint does issue tokens to a Worker. So when the engine has an OAuth 2.0
+// client (X_CLIENT_ID / X_CLIENT_SECRET) and the call did not bring its own app, X signs in this way.
+//
+// The channel's access token is stored as "oauth2:<token>". Postiz builds its X client from the two halves
+// of "<token>:<secret>"; the hook at the bottom turns the halves "oauth2" + "<token>" into a bearer client,
+// so Postiz's publishing code runs unchanged. These tokens last two hours and come with a refresh token.
+
+export const X_OAUTH2 = 'oauth2:';
+const TOKEN_URL = 'https://api.x.com/2/oauth2/token';
+const SCOPES = 'tweet.read tweet.write users.read offline.access media.write like.read';
+const HEADERS = { 'user-agent': 'postizEZ-engine', accept: 'application/json' };
+const b64url = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+/** Whether this call signs in to X with OAuth 2.0: the engine has a client, and the call uses the engine's app. */
+export const xUsesOAuth2 = (env: Env) => !scoped('X_API_KEY') && !!env.X_CLIENT_ID && !!env.X_CLIENT_SECRET;
+
+async function issue(env: Env, form: Record<string, string>): Promise<{ accessToken: string; refreshToken: string; expiresIn: number }> {
+  const res = await fetch(TOKEN_URL, {
+    method: 'POST',
+    headers: { ...HEADERS, 'content-type': 'application/x-www-form-urlencoded', authorization: 'Basic ' + btoa(`${env.X_CLIENT_ID}:${env.X_CLIENT_SECRET}`) },
+    body: new URLSearchParams({ ...form, client_id: String(env.X_CLIENT_ID) }).toString(),
+  });
+  const j = JSON.parse(await accepted(res));
+  // A colon would split wrongly where the token is stored as "oauth2:<token>".
+  if (typeof j?.access_token !== 'string' || !j.access_token || j.access_token.includes(':')) throw new Error('x did not issue an access token');
+  return { accessToken: X_OAUTH2 + j.access_token, refreshToken: typeof j.refresh_token === 'string' ? j.refresh_token : '', expiresIn: Number(j.expires_in) || 7200 };
+}
+
+/** Step 1 (OAuth 2.0, PKCE): the address where the person approves. `codeVerifier` is marked so step 2 knows the flow. */
+export async function xAuthUrl2(env: Env, callback: string): Promise<{ url: string; codeVerifier: string; state: string }> {
+  const verifier = b64url(crypto.getRandomValues(new Uint8Array(32)));
+  const state = b64url(crypto.getRandomValues(new Uint8Array(16)));
+  const challenge = b64url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))));
+  const q = new URLSearchParams({ response_type: 'code', client_id: String(env.X_CLIENT_ID), redirect_uri: callback, scope: SCOPES, state, code_challenge: challenge, code_challenge_method: 'S256' });
+  return { url: `https://x.com/i/oauth2/authorize?${q.toString().replace(/\+/g, '%20')}`, codeVerifier: X_OAUTH2 + verifier, state };
+}
+
+/** Step 2 (OAuth 2.0): the approval is exchanged for the account's tokens, and its profile is read. */
+export async function xAuthenticate2(env: Env, code: string, codeVerifier: string, callback: string) {
+  const t = await issue(env, { grant_type: 'authorization_code', code, redirect_uri: callback, code_verifier: codeVerifier.slice(X_OAUTH2.length) });
+  const res = await fetch(`https://api.x.com/2/users/me?user.fields=username,verified,verified_type,profile_image_url,name`, { headers: { ...HEADERS, authorization: `Bearer ${t.accessToken.slice(X_OAUTH2.length)}` } });
+  const d = JSON.parse(await accepted(res))?.data ?? {};
+  return { id: String(d.id), ...t, name: d.name, picture: d.profile_image_url || '', username: d.username };
+}
+
+/** A new access token (and the refresh token that replaces the one used: X's are single-use). */
+export const xRefresh2 = (env: Env, refreshToken: string) => issue(env, { grant_type: 'refresh_token', refresh_token: refreshToken });
+
+// Postiz (and the engine's lookups) build `new TwitterApi({ appKey, appSecret, accessToken, accessSecret })`
+// from the stored token's halves. For an OAuth 2.0 channel the halves are "oauth2" and the bearer token.
+const maker = Object.getPrototypeOf((new TwitterApi('-') as any)._requestMaker);
+const initializeToken = maker.initializeToken;
+maker.initializeToken = function (token: any) {
+  return initializeToken.call(this, token && typeof token === 'object' && token.accessToken === 'oauth2' && typeof token.accessSecret === 'string' ? token.accessSecret : token);
+};

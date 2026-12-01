@@ -45,7 +45,7 @@ try {
 
 // Every message the engine builds during a call (redact) cuts out that call's app secrets first.
 // The engine's own secrets too, whether or not the call passed an app.
-const ENGINE_SECRETS = ['ENGINE_SECRET', 'X_API_SECRET', 'FACEBOOK_APP_SECRET', 'LINKEDIN_CLIENT_SECRET', 'REDDIT_CLIENT_SECRET', 'THREADS_APP_SECRET'];
+const ENGINE_SECRETS = ['ENGINE_SECRET', 'X_API_SECRET', 'X_CLIENT_SECRET', 'FACEBOOK_APP_SECRET', 'LINKEDIN_CLIENT_SECRET', 'REDDIT_CLIENT_SECRET', 'THREADS_APP_SECRET'];
 useSecrets(() => {
   const s = scope.getStore();
   const own = s ? Object.keys(s).filter((k) => k.endsWith('_SECRET')).map((k) => s[k]) : [];

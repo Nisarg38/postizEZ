@@ -151,6 +151,7 @@ const pct = (v: string) => encodeURIComponent(v).replace(/[!*'()]/g, (c) => `%${
 
 /** OAuth 1.0a (HMAC-SHA1) Authorization header for a GET, signed with the call's app and the channel's token. */
 async function xAuth(env: Env, token: string, url: URL): Promise<string> {
+  if (token.startsWith('oauth2:')) return `Bearer ${token.slice(7)}`; // an OAuth 2.0 channel (see xoauth.ts)
   const app = xApp(env);
   const [accessToken, accessSecret = ''] = token.split(':');
   const oauth: Record<string, string> = {

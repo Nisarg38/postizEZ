@@ -6,6 +6,9 @@ interface Env {
   FACEBOOK_APP_SECRET?: string;
   X_API_KEY?: string;
   X_API_SECRET?: string;
+  /** X's OAuth 2.0 client: when both are set, X channels connect with OAuth 2.0 (see src/xoauth.ts). */
+  X_CLIENT_ID?: string;
+  X_CLIENT_SECRET?: string;
   LINKEDIN_CLIENT_ID?: string;
   LINKEDIN_CLIENT_SECRET?: string;
   /** Meta's Threads use case has its own app id and secret (not the Facebook app's). */
