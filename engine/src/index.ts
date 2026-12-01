@@ -9,7 +9,7 @@ import { clean, log, withQuiet } from './errors';
 import { httpOf, reasonOf } from './reasons';
 import { EngineError } from './errors';
 import { requireSecret } from './seal';
-import { ENGINE_PLATFORMS, accountOf, lastSignal, platformOf, providerFor, tracked } from './platforms';
+import { ENGINE_PLATFORMS, accountOf, lastSignal, platformOf, providerFor, requestCount, tracked } from './platforms';
 import { validatePost, withDefaults } from '../../src/platforms';
 import { connectStart, connectStep } from './connect';
 import { NO_ID, checkStatus, fetchMetrics } from './lookup';
@@ -45,7 +45,10 @@ async function run<R>(method: string, platform: unknown, fn: () => Promise<R>, o
     log(method, p, outcome(r));
     return r;
   } catch (err: any) {
-    log(method, p, err instanceof EngineError ? `error:${err.code}` : 'error');
+    // Why it failed, for whoever reads the log: the reason, the last refused request's HTTP status, how many
+    // requests the call made, the provider's error code, the refused request's host and path, and the engine's own fixed text (never the platform's words).
+    const detail = `:${err instanceof EngineError ? err.reason ?? '-' : reasonOf(lastSignal(), err)}:http${lastSignal()?.status ?? '-'}:c${lastSignal()?.code ?? '-'}-${lastSignal()?.subcode ?? '-'}:n${requestCount()}:${String(lastSignal()?.at ?? '-').replace(/[^\w.]/g, '_')}`;
+    log(method, p, err instanceof EngineError ? `error:${err.code}${detail}:${String(err.message).replace(/^\[\w+\]\s*/, '').replace(/\s+/g, '_')}` : `error${detail}`);
     if (err instanceof EngineError) throw err;
     // Not the engine's own error: its message may hold the platform's words, so it is not passed on.
     throw new EngineError('platform', `${p} call failed${httpOf(lastSignal())}`, reasonOf(lastSignal(), err));

@@ -7,7 +7,8 @@ import { BadBody, Disconnect, RefreshToken } from '../../src/platforms';
 import type { Reason } from './types';
 
 /** The last refusal a call saw: HTTP status and the provider's own error code, if it gave one. */
-export type Signal = { status?: number; code?: string | number; subcode?: number };
+/** `at` (host and path of the refused request, no query) is for the log line only. */
+export type Signal = { status?: number; code?: string | number; subcode?: number; at?: string };
 
 // Graph API error codes (developers.facebook.com/docs/graph-api/guides/error-handling).
 const GRAPH: Record<number, Reason> = {
