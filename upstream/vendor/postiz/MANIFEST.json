@@ -31,6 +31,7 @@
     "libraries/nestjs-libraries/src/integrations/social/mastodon.provider.ts",
     "libraries/nestjs-libraries/src/integrations/social/reddit.provider.ts",
     "libraries/nestjs-libraries/src/integrations/social/social.integrations.interface.ts",
+    "libraries/nestjs-libraries/src/integrations/social/threads.provider.ts",
     "libraries/nestjs-libraries/src/integrations/social/x.provider.ts",
     "libraries/nestjs-libraries/src/integrations/tool.decorator.ts",
     "libraries/nestjs-libraries/src/services/make.is.ts",

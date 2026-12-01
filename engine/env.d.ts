@@ -8,4 +8,7 @@ interface Env {
   X_API_SECRET?: string;
   LINKEDIN_CLIENT_ID?: string;
   LINKEDIN_CLIENT_SECRET?: string;
+  /** Meta's Threads use case has its own app id and secret (not the Facebook app's). */
+  THREADS_APP_ID?: string;
+  THREADS_APP_SECRET?: string;
 }

@@ -6,7 +6,7 @@
 // platform returned that post (published). `missing` tells the caller the post
 // is NOT live, and the caller may then post again, so it comes only from a
 // single-post endpoint's documented not-found answer, which only X has (its
-// tweet ids are global; Mastodon, Meta, LinkedIn and Bluesky not-found answers
+// tweet ids are global; Mastodon, Meta (Threads too), LinkedIn and Bluesky not-found answers
 // also cover posts that may exist or may have been written elsewhere).
 // Everything else (errors, redirects, malformed or partial answers, ambiguous
 // not-found errors, and any lookup without an id) is `unknown`, with a fixed
@@ -19,6 +19,7 @@ import { accountOf, publicHost } from './platforms';
 import type { ChannelRef, PostMetrics, StatusResult } from './types';
 
 const GRAPH = 'https://graph.facebook.com/v25.0';
+const THREADS = 'https://graph.threads.net/v1.0';
 const X_API = 'https://api.x.com/2';
 const BSKY_APPVIEW = 'https://public.api.bsky.app/xrpc';
 const PLC_DIRECTORY = 'https://plc.directory';
@@ -230,7 +231,7 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string)
           if (rec.uri !== id || !isObj(rec.value) || rec.value.$type !== 'app.bsky.feed.post' || problemLike(rec.value) || typeof rec.value.text !== 'string' || !isStr(rec.value.createdAt)) throw new Unknown(r.status);
           return live(`https://bsky.app/profile/${a.internalId}/post/${m[2]}`);
         }
-        // Meta and LinkedIn: their not-found errors also cover posts the token cannot read
+        // Meta (Threads too) and LinkedIn: their not-found errors also cover posts the token cannot read
         // (Graph code 100 "does not exist, cannot be loaded due to missing permissions"), so by id
         // they answer live or unknown, never missing.
         case 'facebook': {
@@ -250,6 +251,12 @@ export async function checkStatus(env: Env, ch: ChannelRef, externalId?: string)
           const r = ok(await get(`${GRAPH}/${encodeURIComponent(id)}?fields=permalink,id,media_type,timestamp&access_token=${encodeURIComponent(token)}`, {}, false));
           // A media post itself: its id, media type and time (any Graph object has an id).
           if (r.id !== id || r.error || !isStr(r.media_type) || !isStr(r.timestamp)) throw new Unknown(200);
+          return live(r.permalink);
+        }
+        case 'threads': {
+          // A published thread has a timestamp and a permalink; an unpublished container has neither.
+          const r = ok(await get(`${THREADS}/${encodeURIComponent(id)}?fields=id,permalink,media_type,timestamp&access_token=${encodeURIComponent(token)}`, {}, false));
+          if (r.id !== id || !isStr(r.media_type) || !isStr(r.timestamp)) throw new Unknown(200);
           return live(r.permalink);
         }
         case 'linkedin': {
@@ -324,6 +331,17 @@ export async function fetchMetrics(env: Env, ch: ChannelRef, ids: string[]): Pro
       await each(async (id) => {
         const r = ok(await get(`${GRAPH}/${encodeURIComponent(id)}?fields=like_count,comments_count&access_token=${encodeURIComponent(token)}`));
         return { likes: n(r.like_count), comments: n(r.comments_count) };
+      });
+      return out;
+    case 'threads':
+      // Threads has no counts on the post itself: its insights (threads_manage_insights) carry them.
+      await each(async (id) => {
+        const r = ok(await get(`${THREADS}/${encodeURIComponent(id)}/insights?metric=likes,replies&access_token=${encodeURIComponent(token)}`));
+        const metric = (name: string) => {
+          const m = list(r.data).find((d) => isObj(d) && d.name === name);
+          return n(m?.total_value?.value ?? (Array.isArray(m?.values) ? m.values[0]?.value : undefined));
+        };
+        return { likes: metric('likes'), comments: metric('replies') };
       });
       return out;
     default:

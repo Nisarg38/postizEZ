@@ -53,7 +53,7 @@ Ask your AI: *"Give me a postizEZ connector URL for the Claude app"* (or ChatGPT
 
 ## Building your own app?
 
-[`engine/`](engine) is a separate, stateless Worker that offers the same publishing (plus LinkedIn, Bluesky and Mastodon) to another Worker over a service binding: no storage, no public address. See [docs/engine.md](docs/engine.md).
+[`engine/`](engine) is a separate, stateless Worker that offers the same publishing (plus Threads, LinkedIn, Bluesky and Mastodon) to another Worker over a service binding: no storage, no public address. See [docs/engine.md](docs/engine.md).
 
 ## Questions
 

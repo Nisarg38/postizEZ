@@ -32,12 +32,28 @@ export function postOf(platform: string, post: EnginePost): PublishPost {
     if (!m || typeof m.url !== 'string' || !/^https:\/\//i.test(m.url)) throw new EngineError('invalid', 'every media item needs an https url');
     return { url: m.url, type: m.type, alt: m.alt, thumbnail: m.thumbnail };
   });
+  if (platform === 'threads') threadsMedia(media);
   return {
     id: crypto.randomUUID(),
     text: post.text,
     media,
     settings: withDefaults(platform, (post.settings as Record<string, unknown>) || {}),
   };
+}
+
+/**
+ * Postiz's Threads provider sends a file as a video when its URL contains ".mp4", and as an image
+ * otherwise, whatever its type says. A post whose URLs would be sent as the other kind is refused here,
+ * before anything is sent. Threads takes at most 20 items in a carousel.
+ */
+function threadsMedia(media: { url: string; type?: string }[]) {
+  if (media.length > 20) throw new EngineError('invalid', 'Threads takes at most 20 media items per post');
+  for (const m of media) {
+    const video = m.type ? m.type === 'video' : /\.(mp4|mov|webm)(\?|$)/i.test(m.url);
+    const sentAsVideo = m.url.toLowerCase().includes('.mp4');
+    if (video && !sentAsVideo) throw new EngineError('invalid', 'Threads videos must be MP4 files whose URL contains ".mp4"');
+    if (!video && sentAsVideo) throw new EngineError('invalid', 'a Threads image URL must not contain ".mp4"');
+  }
 }
 
 type Keys = Readonly<Record<string, string>> | undefined;
@@ -93,7 +109,7 @@ async function settle(
   env: Env, channel: ChannelRef, a: PublishAccount, res: PostResponse, sent: Sent,
   o: { note?: string; continuing?: boolean; wrote?: boolean; keys?: Keys }
 ): Promise<PublishResult> {
-  if (res.status !== 'pending') return published(a.platform, res.postId, res.releaseURL, o.note);
+  if (res.status !== 'pending') return finished(a.platform, res.postId, res.releaseURL, o.note);
   let data = res.pendingData;
   // A publishing write in the first step already went through (e.g. a Facebook Reel's finish): part is live.
   let wrote = !!o.wrote || sent.okPublishWrites > 0;
@@ -114,7 +130,7 @@ async function settle(
       if (wrote && c.status === 'failed') return { status: 'unclear', error: say.partlyLive(a.platform, diffSent(sent, before).signal), reason: c.reason };
       return c;
     }
-    if (r.status === 'completed') return published(a.platform, r.postId, r.releaseURL, o.note);
+    if (r.status === 'completed') return finished(a.platform, r.postId, r.releaseURL, o.note);
     if (sent.okPublishWrites > before.okPublishWrites) wrote = true;
     const progressed = JSON.stringify(r.pendingData) !== JSON.stringify(data);
     data = r.pendingData;
@@ -141,6 +157,16 @@ function noteOf(platform: string, note: string): string {
   return text;
 }
 const isFixedNote = (platform: string, note: string) => NOTES.some(([, t]) => t(platform) === note) || note === `the post is live on ${platform}, but a follow-up step failed`;
+
+/**
+ * A provider's "done": published only with the post's id. Without one (the platform answered the publishing
+ * write without an id, say), the post may be live but cannot be named: unclear, never an id of "undefined".
+ */
+function finished(platform: string, postId: unknown, url: string | undefined, warning?: string): PublishResult {
+  const id = typeof postId === 'number' && Number.isFinite(postId) ? String(postId) : typeof postId === 'string' ? postId.trim() : '';
+  if (!id || id === 'undefined' || id === 'null') return { status: 'unclear', error: say.unclear(platform), reason: 'unknown' };
+  return published(platform, id, url, warning);
+}
 
 const published = (platform: string, postId: string, url: string | undefined, warning?: string, reason: Reason = 'unknown'): PublishResult => ({
   status: 'published',
@@ -188,7 +214,10 @@ export function classify(platform: string, err: any, sent: Sent): PublishResult 
   return { status: 'unclear', error: say.unclear(platform, signal), reason };
 }
 
-/** The provider's own refresh. Providers without one (X, Mastodon, Bluesky, Facebook pages) need a reconnect instead. */
+/**
+ * The provider's own refresh. Providers without one (X, Mastodon, Bluesky, Facebook pages) need a reconnect instead.
+ * Threads: the refresh token is the long-lived access token itself, refreshable once it is a day old, until it expires (60 days).
+ */
 export async function refreshToken(env: Env, channel: ChannelRef, keys?: Keys): Promise<ChannelTokens> {
   const a = accountOf(channel);
   const p = providerFor(channel.platform, env as any, keys);
@@ -206,7 +235,9 @@ export async function refreshToken(env: Env, channel: ChannelRef, keys?: Keys): 
   if (!fresh || typeof fresh.accessToken !== 'string' || !fresh.accessToken) throw new EngineError('reconnect', `${a.platform} tokens cannot be refreshed; reconnect the channel`, 'auth');
   if (fresh.refreshToken !== undefined && fresh.refreshToken !== null && typeof fresh.refreshToken !== 'string') throw new EngineError('platform', `${a.platform} returned unexpected tokens; try again later or reconnect the channel`, 'unknown');
   // A refresh token handed back as the new access token (the old one, or the new one twice) is not a refresh.
-  if (fresh.accessToken === channel.tokens.refreshToken || fresh.accessToken === fresh.refreshToken) throw new EngineError('platform', `${a.platform} returned unexpected tokens; try again later or reconnect the channel`, 'unknown');
+  // Except on Threads: its long-lived token refreshes itself, so Postiz keeps it as both (and Meta may hand
+  // the same string back with a later expiry).
+  if (a.platform !== 'threads' && (fresh.accessToken === channel.tokens.refreshToken || fresh.accessToken === fresh.refreshToken)) throw new EngineError('platform', `${a.platform} returned unexpected tokens; try again later or reconnect the channel`, 'unknown');
   return {
     ...channel.tokens,
     accessToken: fresh.accessToken,

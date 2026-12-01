@@ -49,7 +49,8 @@ export function redirectBase(platform: Platform, redirectUri: unknown): string {
   } catch {
     throw new EngineError('invalid', 'redirectUri is not a URL');
   }
-  const local = ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname);
+  // Threads: Postiz sends a non-https base through a third-party redirector (redirectmeto.com), so it must be https.
+  const local = platform !== 'threads' && ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname);
   const suffix = `/integrations/social/${platform}`;
   if ((u.protocol !== 'https:' && !(u.protocol === 'http:' && local)) || u.username || u.password || u.search || u.hash || !u.pathname.endsWith(suffix)) {
     throw new EngineError('invalid', `redirectUri must be https://<your app>${suffix} with no query string`);
@@ -106,6 +107,14 @@ const instanceForm = (error?: string): ConnectStep => ({
   ...(error ? { error } : {}),
 });
 
+/** Meta documents response_type=code on the Threads authorize URL; Postiz leaves it out. */
+function withResponseType(platform: Platform, url: string): string {
+  if (platform !== 'threads') return url;
+  const u = new URL(url);
+  if (!u.searchParams.has('response_type')) u.searchParams.set('response_type', 'code');
+  return u.toString();
+}
+
 export async function connectStart(env: Env, platformIn: unknown, redirectUri: string, appIn?: unknown): Promise<ConnectResult> {
   const platform = platformOf(platformIn);
   const base = redirectBase(platform, redirectUri);
@@ -118,7 +127,7 @@ export async function connectStart(env: Env, platformIn: unknown, redirectUri: s
     const { url, codeVerifier, state } = await withRedirectBase(base, () => p.generateAuthUrl()).catch((err) => {
       throw new EngineError('platform', say.failed(platform, 'login start', lastSignal()), reasonOf(lastSignal(), err));
     });
-    return next(env, platform, redirectUri, { kind: 'redirect', url }, { phase: 'oauth', state, codeVerifier, ...(app ? { app } : {}) });
+    return next(env, platform, redirectUri, { kind: 'redirect', url: withResponseType(platform, url) }, { phase: 'oauth', state, codeVerifier, ...(app ? { app } : {}) });
   });
 }
 
