@@ -7,8 +7,16 @@ import { BadBody, Disconnect, RefreshToken } from '../../src/platforms';
 import type { Reason } from './types';
 
 /** The last refusal a call saw: HTTP status and the provider's own error code, if it gave one. */
-/** `at` (host and path of the refused request, no query) is for the log line only. */
-export type Signal = { status?: number; code?: string | number; subcode?: number; at?: string };
+/** `at` (host and path of the refused request, no query) and `words` (see wordsOf) are for the log line only. */
+export type Signal = { status?: number; code?: string | number; subcode?: number; at?: string; words?: string };
+
+/**
+ * The plain words of a refusal, for the log line only: lowercase or capitalised words of 2 to 14 letters,
+ * 80 characters at most. Anything with a digit, a symbol or mixed case (tokens, secrets, ids, addresses)
+ * is dropped, so what a platform echoes back never reaches the log.
+ */
+export const wordsOf = (text: string): string =>
+  (text.slice(0, 600).match(/[A-Za-z0-9_-]+/g) || []).filter((w) => /^[A-Z]?[a-z]{1,13}$/.test(w)).join('_').slice(0, 80);
 
 // Graph API error codes (developers.facebook.com/docs/graph-api/guides/error-handling).
 const GRAPH: Record<number, Reason> = {
