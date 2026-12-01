@@ -46,8 +46,8 @@ async function run<R>(method: string, platform: unknown, fn: () => Promise<R>, o
     return r;
   } catch (err: any) {
     // Why it failed, for whoever reads the log: the reason, the last refused request's HTTP status, how many
-    // requests the call made, and the engine's own fixed text (never the platform's words).
-    const detail = `:${err instanceof EngineError ? err.reason ?? '-' : reasonOf(lastSignal(), err)}:http${lastSignal()?.status ?? '-'}:n${requestCount()}`;
+    // requests the call made, the provider's error code, the refused request's host and path, and the engine's own fixed text (never the platform's words).
+    const detail = `:${err instanceof EngineError ? err.reason ?? '-' : reasonOf(lastSignal(), err)}:http${lastSignal()?.status ?? '-'}:c${lastSignal()?.code ?? '-'}-${lastSignal()?.subcode ?? '-'}:n${requestCount()}:${String(lastSignal()?.at ?? '-').replace(/[^\w.]/g, '_')}`;
     log(method, p, err instanceof EngineError ? `error:${err.code}${detail}:${String(err.message).replace(/^\[\w+\]\s*/, '').replace(/\s+/g, '_')}` : `error${detail}`);
     if (err instanceof EngineError) throw err;
     // Not the engine's own error: its message may hold the platform's words, so it is not passed on.

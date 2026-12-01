@@ -238,7 +238,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   await rememberIssued(u, res);
   // The structured code is read from 4xx answers only (status alone decides 3xx, 408 and 5xx), from the provider it belongs to.
   const code = s && res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429 ? await providerCode(u, res) : {};
-  if (s && !res.ok) s.signal = { status: res.status, ...code };
+  if (s && !res.ok) s.signal = { status: res.status, ...code, at: `${u.hostname}${u.pathname}` };
   if (s && publishing) {
     if (res.status >= 500 || res.status === 408 || (res.status >= 300 && res.status < 400)) {
       s.doubtfulWrites++;
