@@ -35,7 +35,9 @@ async function signed(env: Env, method: 'GET' | 'POST', url: string, oauthExtra:
   const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(`${pct(app.secret)}&${pct(tokenSecret)}`), { name: 'HMAC', hash: 'SHA-1' }, false, ['sign']);
   oauth.oauth_signature = btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(base)))));
   const qs = Object.entries(query).map(([k, v]) => `${pct(k)}=${pct(v)}`).join('&');
-  return fetch(qs ? `${url}?${qs}` : url, { method, headers: { authorization: 'OAuth ' + Object.keys(oauth).sort().map((k) => `${pct(k)}="${pct(oauth[k])}"`).join(', ') } });
+  // A Worker's fetch sends no User-Agent or Accept on its own. The same genuine approval that X answered with
+  // HTTP 500 from a Worker was accepted from a server whose client sends them, so they are sent here too.
+  return fetch(qs ? `${url}?${qs}` : url, { method, headers: { 'user-agent': 'postizEZ-engine', accept: '*/*', 'accept-language': '*', authorization: 'OAuth ' + Object.keys(oauth).sort().map((k) => `${pct(k)}="${pct(oauth[k])}"`).join(', ') } });
 }
 
 /** The answer's body, when X accepted the request; a refusal throws (the caller reports it with fixed text). */
