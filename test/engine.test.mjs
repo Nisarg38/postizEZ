@@ -115,7 +115,8 @@ test('redirectUri must be the platform callback on https', async () => {
 
 test('connect X: OAuth redirect, then done (OAuth 1.0a)', async () => {
   route(/POST https:\/\/api\.(twitter|x)\.com\/oauth\/request_token/, (r) => {
-    assert.equal(form(r.body).oauth_callback, redirect('x'));
+    // The engine signs X's sign-in itself: every OAuth parameter is in the Authorization header.
+    assert.ok(r.headers.authorization.includes(`oauth_callback="${encodeURIComponent(redirect('x'))}"`));
     assert.match(r.headers.authorization, /oauth_consumer_key="test-x-key"/);
     return text('oauth_token=req-token&oauth_token_secret=req-secret&oauth_callback_confirmed=true');
   });

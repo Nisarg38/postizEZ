@@ -3,6 +3,7 @@
 // app registration, Bluesky's app-password login); the state between steps is
 // sealed into `context` instead of being stored.
 import { appOf, appScope, withEnv } from './appkeys';
+import { xAuthUrl, xAuthenticate } from './xoauth';
 import { EngineError, clean as cleanResult, contains, withQuiet } from './errors';
 import { reasonOf, say } from './reasons';
 import { blueskyService, lastSignal, platformOf, providerFor, publicHost } from './platforms';
@@ -125,7 +126,8 @@ export async function connectStart(env: Env, platformIn: unknown, redirectUri: s
   if (platform === 'bluesky') return next(env, platform, redirectUri, blueskyForm(), { phase: 'bluesky' });
   if (platform === 'mastodon') return next(env, platform, redirectUri, instanceForm(), { phase: 'instance' });
   return withEnv(keys, async () => {
-    const { url, codeVerifier, state } = await withRedirectBase(base, () => p.generateAuthUrl()).catch((err) => {
+    // X: the engine's own sign-in requests (see xoauth.ts); every other platform: Postiz's provider.
+    const { url, codeVerifier, state } = await withRedirectBase(base, () => (platform === 'x' ? xAuthUrl(env, redirectUri) : p.generateAuthUrl())).catch((err) => {
       throw new EngineError('platform', say.failed(platform, 'login start', lastSignal()), reasonOf(lastSignal(), err));
     });
     return next(env, platform, redirectUri, { kind: 'redirect', url: withResponseType(platform, url) }, { phase: 'oauth', state, codeVerifier, ...(app ? { app } : {}) });
@@ -198,7 +200,7 @@ async function stepWith(env: Env, platform: Platform, redirectUri: string, base:
       const state = answer.state || answer.oauth_token || ''; // X (OAuth 1.0a) answers with oauth_token / oauth_verifier
       const code = answer.code || answer.oauth_verifier || '';
       if (!code || !state || state !== ctx.state) throw new EngineError('expired', 'This login does not match the one that was started. Start again.');
-      const auth = await withRedirectBase(base, () => p.authenticate({ code, codeVerifier: ctx.codeVerifier }, ctx.client)).catch((err) => {
+      const auth: any = await withRedirectBase(base, () => (platform === 'x' ? xAuthenticate(env, code, String(ctx.codeVerifier)) : p.authenticate({ code, codeVerifier: ctx.codeVerifier }, ctx.client)) as Promise<any>).catch((err) => {
         // Fixed text: the failure may come after the token exchange, and the platform's message could echo the new token.
         throw new EngineError('platform', `${say.failed(platform, 'login', lastSignal())}; start the connect again`, reasonOf(lastSignal(), err));
       });
