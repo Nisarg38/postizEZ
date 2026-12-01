@@ -171,6 +171,64 @@ test('a failed sign-in logs the plain words of the refusal, and nothing token-li
   assert.doesNotMatch(line, /sEcReT|abcdef0123|verifier_/);
 });
 
+test('X with an OAuth 2.0 client: connect by PKCE, publish with the bearer token, refresh', async () => {
+  const e = engine({ ...env, X_CLIENT_ID: 'x-client', X_CLIENT_SECRET: 'x-client-secret-0123456789' });
+  const start = await e.connectStart({ platform: 'x', redirectUri: redirect('x') });
+  assert.equal(start.step.kind, 'redirect');
+  const q = query(start.step.url);
+  assert.match(start.step.url, /^https:\/\/x\.com\/i\/oauth2\/authorize\?/);
+  assert.equal(q.client_id, 'x-client');
+  assert.equal(q.redirect_uri, redirect('x'));
+  assert.equal(q.code_challenge_method, 'S256');
+  assert.match(q.scope, /tweet\.write.*offline\.access.*media\.write/);
+
+  await rejects(e.connectStep({ platform: 'x', redirectUri: redirect('x'), context: start.context, answer: { state: 'other', code: 'c' } }), 'expired');
+
+  let exchange;
+  route(/POST https:\/\/api\.x\.com\/2\/oauth2\/token/, async (r) => {
+    exchange = { auth: r.headers.authorization, form: Object.fromEntries(new URLSearchParams(r.body)) };
+    return json({ token_type: 'bearer', expires_in: 7200, access_token: 'bearer-access-token-1', refresh_token: 'refresh-token-000001', scope: 'tweet.write' });
+  });
+  let meAuth;
+  route(/GET https:\/\/api\.x\.com\/2\/users\/me/, (r) => {
+    meAuth = r.headers.authorization;
+    return json({ data: { id: '42', name: 'Tester', username: 'tester', profile_image_url: 'https://pbs.example.com/a.jpg' } });
+  });
+  const done = await e.connectStep({ platform: 'x', redirectUri: redirect('x'), context: start.context, answer: { state: q.state, code: 'the-code' } });
+  assert.equal(done.step.kind, 'done');
+  assert.equal(exchange.auth, 'Basic ' + btoa('x-client:x-client-secret-0123456789'));
+  assert.equal(exchange.form.grant_type, 'authorization_code');
+  assert.equal(exchange.form.code, 'the-code');
+  assert.equal(exchange.form.redirect_uri, redirect('x'));
+  assert.ok(exchange.form.code_verifier.length >= 43);
+  assert.equal(meAuth, 'Bearer bearer-access-token-1');
+  assert.equal(done.step.tokens.accessToken, 'oauth2:bearer-access-token-1');
+  assert.equal(done.step.tokens.refreshToken, 'refresh-token-000001');
+  assert.ok(done.step.tokens.expiresAt > Date.now() + 7000_000);
+  assert.deepEqual(done.step.account, { externalId: '42', name: 'Tester', username: 'tester', picture: 'https://pbs.example.com/a.jpg' });
+
+  // Postiz's publishing code, unchanged, sends the bearer token.
+  let tweetAuth;
+  route(/POST https:\/\/api\.(twitter|x)\.com\/2\/tweets/, (r) => {
+    tweetAuth = r.headers.authorization;
+    return json({ data: { id: '1900', text: 'hi' } });
+  });
+  const channel = { platform: 'x', externalId: '42', tokens: done.step.tokens };
+  const pub = await e.publish({ channel, post: { text: 'hi' } });
+  assert.equal(pub.status, 'published');
+  assert.equal(tweetAuth, 'Bearer bearer-access-token-1');
+
+  route(/POST https:\/\/api\.x\.com\/2\/oauth2\/token/, async (r) => {
+    exchange = { form: Object.fromEntries(new URLSearchParams(r.body)) };
+    return json({ token_type: 'bearer', expires_in: 7200, access_token: 'bearer-access-token-2', refresh_token: 'refresh-token-000002' });
+  });
+  const fresh = await e.refreshToken({ channel });
+  assert.equal(exchange.form.grant_type, 'refresh_token');
+  assert.equal(exchange.form.refresh_token, 'refresh-token-000001');
+  assert.equal(fresh.accessToken, 'oauth2:bearer-access-token-2');
+  assert.equal(fresh.refreshToken, 'refresh-token-000002');
+});
+
 test('connect LinkedIn: OAuth redirect, then done with a refresh token', async () => {
   const e = engine();
   const start = await e.connectStart({ platform: 'linkedin', redirectUri: redirect('linkedin') });

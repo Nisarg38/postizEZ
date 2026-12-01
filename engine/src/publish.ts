@@ -8,6 +8,7 @@ import { appOf, withEnv } from './appkeys';
 import { EngineError } from './errors';
 import { Ambiguous, HeldBack, RateLimited, accountOf, diffSent, lastSignal, providerFor, tracked, type Sent } from './platforms';
 import { seal, unseal } from './seal';
+import { X_OAUTH2, xRefresh2 } from './xoauth';
 import type { ChannelRef, ChannelTokens, EnginePost, Platform, PublishResult, Reason } from './types';
 
 
@@ -225,6 +226,8 @@ export async function refreshToken(env: Env, channel: ChannelRef, keys?: Keys): 
   // Inside the app's scope throughout, so an error message has its secret cut out before it is shortened.
   const fresh = await withEnv(keys, async () => {
     try {
+      // X (OAuth 2.0 channels): the engine's own refresh; Postiz has none for X.
+      if (channel.platform === 'x' && channel.tokens.accessToken.startsWith(X_OAUTH2)) return await xRefresh2(env, channel.tokens.refreshToken!);
       return await p.refreshToken(channel.tokens.refreshToken!);
     } catch (err) {
       if (err instanceof RefreshToken || err instanceof Disconnect) throw new EngineError('reconnect', `${a.platform} refused the refresh; reconnect the channel`, 'auth');

@@ -248,6 +248,7 @@ npx wrangler secret put ENGINE_SECRET -c engine/wrangler.jsonc     # openssl ran
 # the app keys of the platforms you use (same apps as the self-host edition; see browser-playbook.md):
 npx wrangler secret put FACEBOOK_APP_ID -c engine/wrangler.jsonc   # and FACEBOOK_APP_SECRET
 npx wrangler secret put X_API_KEY -c engine/wrangler.jsonc         # and X_API_SECRET
+npx wrangler secret put X_CLIENT_ID -c engine/wrangler.jsonc       # and X_CLIENT_SECRET: X then connects with OAuth 2.0 (needed on Workers: X refuses the OAuth 1.0a token exchange from them)
 npx wrangler secret put LINKEDIN_CLIENT_ID -c engine/wrangler.jsonc  # and LINKEDIN_CLIENT_SECRET
 npx wrangler secret put THREADS_APP_ID -c engine/wrangler.jsonc    # and THREADS_APP_SECRET (see Threads below)
 npm run deploy:engine

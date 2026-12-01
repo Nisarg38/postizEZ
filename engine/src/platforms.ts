@@ -38,7 +38,24 @@ export function platformOf(value: unknown): Platform {
 /** The provider for a platform, once its app keys are set (in the engine, or for this call: `app`). */
 export function providerFor(platform: Platform, env: Record<string, unknown>, app?: Readonly<Record<string, string>>) {
   if (!app && !configured(platform, env)) throw new EngineError('not_configured', `${platform} has no app keys in this engine`);
-  return provider(platform);
+  const p = provider(platform);
+  if (platform === 'x') bearerAware(p);
+  return p;
+}
+
+/**
+ * Postiz signs its tweet requests itself (signOAuth1) from the stored token's two halves. For an OAuth 2.0
+ * channel ("oauth2:<token>", see xoauth.ts) the same call hands back the bearer header instead.
+ */
+const bearer = new WeakSet<object>();
+function bearerAware(p: any) {
+  const proto = Object.getPrototypeOf(p);
+  if (bearer.has(proto) || typeof proto?.signOAuth1 !== 'function') return;
+  bearer.add(proto);
+  const sign = proto.signOAuth1;
+  proto.signOAuth1 = function (method: string, url: string, accessToken: string, accessSecret: string) {
+    return accessToken === 'oauth2' ? `Bearer ${accessSecret}` : sign.call(this, method, url, accessToken, accessSecret);
+  };
 }
 
 /**
@@ -156,7 +173,7 @@ export function harmlessWrite(method: string, u: URL, body: string): boolean {
   if (path === '/oauth/token' || path === '/api/v1/apps' || /^\/api\/v[12]\/media$/.test(path)) return true;
   // X: OAuth and media upload
   if (['api.x.com', 'api.twitter.com', 'upload.twitter.com'].includes(host)) {
-    if (/^\/oauth\/(request_token|access_token)$/.test(path) || /^\/2\/media\/upload(\/initialize|\/[\w-]+\/(append|finalize))?$/.test(path) || path === '/1.1/media/upload.json') return true;
+    if (/^\/oauth\/(request_token|access_token)$/.test(path) || path === '/2/oauth2/token' || /^\/2\/media\/upload(\/initialize|\/[\w-]+\/(append|finalize))?$/.test(path) || path === '/1.1/media/upload.json') return true;
   }
   // LinkedIn: token exchange, upload registration, and the upload URLs it hands out
   if (host === 'www.linkedin.com' && path === '/oauth/v2/accessToken') return true;
