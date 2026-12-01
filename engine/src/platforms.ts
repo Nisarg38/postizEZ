@@ -251,7 +251,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
  * At most 64 KB of a copy of an answer, parsed as JSON, within 2 seconds. `ok` false when it is larger,
  * slower, unreadable or not JSON. The provider still gets the whole body (it reads the original).
  */
-async function readJson(res: Response, cap = 65_536): Promise<{ ok: boolean; body?: any }> {
+async function readJson(res: Response, cap = 65_536): Promise<{ ok: boolean; body?: any; text?: string }> {
   if (!res.body) return { ok: true };
   const reader = res.clone().body!.getReader();
   const chunks: Uint8Array[] = [];
@@ -275,10 +275,12 @@ async function readJson(res: Response, cap = 65_536): Promise<{ ok: boolean; bod
     clearTimeout(timer);
     reader.cancel().catch(() => {});
   }
+  const text = new TextDecoder().decode(Buffer.concat(chunks));
   try {
-    return { ok: true, body: JSON.parse(new TextDecoder().decode(Buffer.concat(chunks))) };
+    return { ok: true, body: JSON.parse(text) };
   } catch {
-    return { ok: false };
+    // Read in full, but not JSON: the text is handed back for the callers that know another format.
+    return { ok: false, text };
   }
 }
 
@@ -298,8 +300,17 @@ async function rememberIssued(u: URL, res: Response) {
   const pages = graph && last === 'accounts';
   if (!issuing && !pages) return;
   // Page listings run larger than token answers (a picture per Page): up to 1 MB.
-  const { ok, body } = await readJson(res, pages ? 1_048_576 : 65_536);
+  const { ok, body, text } = await readJson(res, pages ? 1_048_576 : 65_536);
   if (!ok) {
+    // OAuth 1.0a (X) answers its token endpoints as a form (`oauth_token=…&oauth_token_secret=…`), not JSON.
+    // The request token itself is public (it goes into the login address), so only its secret is kept;
+    // the access token and its secret are both credentials.
+    const form = res.ok && text !== undefined && /^\/oauth\/(request_token|access_token)$/.test(u.pathname) ? new URLSearchParams(text) : undefined;
+    const secret = form?.get('oauth_token_secret');
+    if (form && secret) {
+      remember(last === 'access_token' ? [form.get('oauth_token'), secret] : [secret]);
+      return;
+    }
     if (res.ok) taint();
     return;
   }
