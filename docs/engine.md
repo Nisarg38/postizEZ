@@ -129,7 +129,7 @@ An `unknown` answer's `error` is fixed text: the platform and the HTTP status (`
 
 ### Connecting
 
-Each step is a `redirect`, a `form`, a `choose` (pick one), or `done` with the tokens and the account:
+Each step is a `redirect`, a `form`, a `choose` (pick one, or several when it says `multiple`), or `done` with the tokens and the account:
 
 | Platform | Steps |
 |---|---|
@@ -139,6 +139,8 @@ Each step is a `redirect`, a `form`, a `choose` (pick one), or `done` with the t
 | Facebook, Instagram | `redirect` → `choose` (the Page or Instagram account) → `done` |
 
 After a `redirect`, the platform sends the browser back to `redirectUri`; pass its query parameters as `answer`. After a `form`, pass the submitted values by field name; after a `choose`, `{ choice: <option id> }`. A bad answer returns the same step with `error` set.
+
+A `choose` with `multiple: true` (Facebook Pages, Instagram accounts) lets the person connect several options from one login: answer its `context` once per option chosen, each time with `{ choice: <option id> }`. Each answer returns that option's own `done`, with its own tokens (a Page token per Page) and account, and the context stays valid for the other options until it expires (30 minutes). The caller decides what to store; to connect all or none, collect every `done` before storing any.
 
 `redirectUri` must be `https://<your app>/integrations/social/<platform>` (Postiz builds each platform's redirect from the part before `/integrations/social/`), with no query string, and must be registered in the platform app. `http://` is accepted only for `localhost`, and never for Threads (Postiz would route a non-https callback through a third-party redirector).
 
