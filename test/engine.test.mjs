@@ -50,10 +50,10 @@ test('fetch answers 404 to everything', async () => {
 });
 
 test('the self-host edition still lists only its own platforms', async () => {
-  // The engine registers Bluesky, Mastodon and LinkedIn; the self-host PLATFORMS must not grow.
+  // The engine registers Bluesky, Mastodon, LinkedIn and Threads; the self-host PLATFORMS must not grow.
   const src = readFileSync(resolve(REPO, 'src/platforms/index.ts'), 'utf8');
   assert.match(src, /facebook:.*\n.*instagram:.*\n.*x:.*\n.*reddit:/);
-  assert.doesNotMatch(src, /bluesky|mastodon|linkedin/i);
+  assert.doesNotMatch(src, /bluesky|mastodon|linkedin|threads\.provider|THREADS_/i);
 });
 
 // ── validate ─────────────────────────────────────────────────────────────────
@@ -1719,8 +1719,9 @@ test('no error, warning or thrown message ever carries text from a platform answ
   ];
   const ig = { platform: 'instagram', externalId: 'ig1', tokens: { accessToken: 'a___b' } };
   const liR = { ...li, tokens: { accessToken: 'old', refreshToken: 'rt' } };
-  const channels = [masto, bsky, xch, fb, ig, liR];
-  const ids = { mastodon: '555', bluesky: 'at://did:plc:me/app.bsky.feed.post/3k', x: '111', facebook: 'p1_1', instagram: 'm1', linkedin: 'urn:li:share:1' };
+  const thR = { platform: 'threads', externalId: '1789', tokens: { accessToken: 'th-long', refreshToken: 'th-long' } };
+  const channels = [masto, bsky, xch, fb, ig, liR, thR];
+  const ids = { mastodon: '555', bluesky: 'at://did:plc:me/app.bsky.feed.post/3k', x: '111', facebook: 'p1_1', instagram: 'm1', linkedin: 'urn:li:share:1', threads: 't1' };
   const seen = [];
   const collect = async (promise) => {
     try {
@@ -1742,7 +1743,7 @@ test('no error, warning or thrown message ever carries text from a platform answ
         await collect(e.refreshToken({ channel: { ...channel, tokens: { ...channel.tokens, refreshToken: 'rt-0123456789' } } }));
         await collect(e.fetchMetrics({ channel, externalIds: [ids[channel.platform]] }));
       }
-      for (const platform of ['x', 'linkedin', 'facebook', 'instagram', 'bluesky', 'mastodon']) {
+      for (const platform of ['x', 'linkedin', 'facebook', 'instagram', 'bluesky', 'mastodon', 'threads']) {
         const start = await e.connectStart({ platform, redirectUri: redirect(platform) }).catch((err) => (seen.push(err.message), null));
         if (!start) continue;
         const state = start.step.kind === 'redirect' ? new URL(start.step.url).searchParams.get('state') || new URL(start.step.url).searchParams.get('oauth_token') : '';
@@ -1862,4 +1863,207 @@ test('sibling Page tokens, a rotated refresh token twice, oversized channel toke
   route(/POST https:\/\/social\.example\.org\/api\/v1\/statuses/, () => json({ id: '871' }));
   const pub = await engine().publish({ channel: masto, post: { text: 'img', media: [{ url: 'https://cdn.example.com/session/photo.jpg', type: 'image' }] } });
   assert.equal(pub.status, 'published', JSON.stringify(pub));
+});
+
+// ── Threads ──────────────────────────────────────────────────────────────────
+
+const TH = 'https://graph\\.threads\\.net';
+const th = { platform: 'threads', externalId: '1789', tokens: { accessToken: 'th-long', refreshToken: 'th-long' } };
+const thMe = () => route(new RegExp(`GET ${TH}/v1\\.0/me\\?fields=id,username`), () => json({ id: '1789', username: 'thtester', threads_profile_picture_url: 'https://cdn.example.com/th.jpg' }));
+
+test('connect Threads: OAuth redirect with its own app, then done with the long-lived token', async () => {
+  const e = engine();
+  const start = await e.connectStart({ platform: 'threads', redirectUri: redirect('threads') });
+  assert.equal(start.step.kind, 'redirect');
+  const u = new URL(start.step.url);
+  assert.equal(u.origin + u.pathname, 'https://www.threads.net/oauth/authorize');
+  const q = query(start.step.url);
+  assert.equal(q.client_id, '7700112233', 'the Threads app, not the Facebook app');
+  assert.equal(q.redirect_uri, redirect('threads'));
+  for (const s of ['threads_basic', 'threads_content_publish']) assert.ok(q.scope.split(',').includes(s), s);
+  route(new RegExp(`GET ${TH}/oauth/access_token`), (r) => {
+    const f = query(r.url);
+    assert.equal(f.client_secret, 'test-th-secret');
+    assert.equal(f.redirect_uri, redirect('threads'));
+    assert.equal(f.code, 'th-code');
+    return json({ access_token: 'th-short-0123456789', user_id: 1789 });
+  });
+  route(new RegExp(`GET ${TH}/access_token\\?grant_type=th_exchange_token`), (r) => {
+    assert.equal(query(r.url).access_token, 'th-short-0123456789');
+    return json({ access_token: 'th-long-0123456789', token_type: 'bearer', expires_in: 5183944 });
+  });
+  thMe();
+  const done = await e.connectStep({ platform: 'threads', redirectUri: redirect('threads'), context: start.context, answer: { code: 'th-code', state: q.state } });
+  assert.equal(done.step.kind, 'done');
+  assert.equal(done.step.tokens.accessToken, 'th-long-0123456789');
+  assert.equal(done.step.tokens.refreshToken, 'th-long-0123456789', 'Threads refreshes the long-lived token itself');
+  assert.ok(done.step.tokens.expiresAt > Date.now() + 57 * 86400_000 && done.step.tokens.expiresAt < Date.now() + 60 * 86400_000);
+  assert.deepEqual(done.step.account, { externalId: '1789', name: 'thtester', username: 'thtester', picture: 'https://cdn.example.com/th.jpg' });
+  await rejects(e.connectStep({ platform: 'threads', redirectUri: redirect('threads'), context: start.context, answer: { error: 'access_denied', state: q.state } }), 'platform');
+  await rejects(engine({ ENGINE_SECRET: env.ENGINE_SECRET }).connectStart({ platform: 'threads', redirectUri: redirect('threads') }), 'not_configured');
+});
+
+test('publish Threads text: container, status, publish, permalink in one call', async () => {
+  route(new RegExp(`POST ${TH}/v1\\.0/1789/threads$`), (r) => {
+    const f = form(r.body);
+    assert.equal(f.media_type, 'TEXT');
+    assert.equal(f.text, 'hello threads');
+    return json({ id: 'c1' });
+  });
+  route(new RegExp(`GET ${TH}/v1\\.0/c1\\?fields=status`), () => json({ status: 'FINISHED', id: 'c1' }));
+  route(new RegExp(`POST ${TH}/v1\\.0/1789/threads_publish\\?creation_id=c1&`), () => json({ id: 't1' }));
+  route(new RegExp(`GET ${TH}/v1\\.0/t1\\?fields=id,permalink`), () => json({ id: 't1', permalink: 'https://www.threads.net/@thtester/post/ABC' }));
+  const r = await engine().publish({ channel: th, post: { text: 'hello threads' } });
+  assert.deepEqual(r, { status: 'published', externalId: 't1', url: 'https://www.threads.net/@thtester/post/ABC' });
+  assert.equal(requests.filter((x) => /threads_publish/.test(x.url)).length, 1);
+});
+
+test('publish Threads carousel: children, then the carousel, each waited for, then one publish', async () => {
+  const children = [];
+  route(new RegExp(`POST ${TH}/v1\\.0/1789/threads\\?`), (r) => {
+    const q = query(r.url);
+    if (q.media_type === 'CAROUSEL') {
+      assert.equal(q.children, 'k1,k2');
+      return json({ id: 'car1' });
+    }
+    assert.equal(q.is_carousel_item, 'true');
+    children.push(q);
+    return json({ id: `k${children.length}` });
+  });
+  let video = 'IN_PROGRESS';
+  route(new RegExp(`GET ${TH}/v1\\.0/k1\\?fields=status`), () => json({ status: 'FINISHED' }));
+  route(new RegExp(`GET ${TH}/v1\\.0/k2\\?fields=status`), () => json({ status: video }));
+  route(new RegExp(`GET ${TH}/v1\\.0/car1\\?fields=status`), () => json({ status: 'FINISHED' }));
+  route(new RegExp(`POST ${TH}/v1\\.0/1789/threads_publish\\?creation_id=car1&`), () => json({ id: 't2' }));
+  route(new RegExp(`GET ${TH}/v1\\.0/t2\\?fields=id,permalink`), () => json({ id: 't2', permalink: 'https://www.threads.net/@thtester/post/DEF' }));
+  const e = engine();
+  const post = { text: 'two', media: [{ url: 'https://cdn.example.com/a.jpg', type: 'image' }, { url: 'https://cdn.example.com/b.mp4', type: 'video' }] };
+  const first = await e.publish({ channel: th, post });
+  assert.equal(first.status, 'pending', 'the video child is still processing');
+  assert.deepEqual(children.map((c) => [c.media_type, c.image_url || c.video_url]), [['IMAGE', 'https://cdn.example.com/a.jpg'], ['VIDEO', 'https://cdn.example.com/b.mp4']]);
+  assert.equal(requests.filter((x) => /threads_publish/.test(x.url)).length, 0);
+  video = 'FINISHED';
+  const done = await e.continuePublish({ channel: th, pending: first.pending });
+  assert.deepEqual(done, { status: 'published', externalId: 't2', url: 'https://www.threads.net/@thtester/post/DEF' });
+  assert.equal(requests.filter((x) => /threads_publish/.test(x.url)).length, 1);
+});
+
+test('Threads media the provider would send as the wrong kind is refused before anything is sent', async () => {
+  const e = engine();
+  const pub = (media) => e.publish({ channel: th, post: { text: 'm', media } });
+  assert.equal((await pub([{ url: 'https://cdn.example.com/v.mov', type: 'video' }])).code, 'invalid');
+  assert.equal((await pub([{ url: 'https://cdn.example.com/v', type: 'video' }])).code, 'invalid');
+  assert.equal((await pub([{ url: 'https://cdn.example.com/a.mp4.jpg', type: 'image' }])).code, 'invalid');
+  assert.equal((await pub(Array.from({ length: 21 }, (_, i) => ({ url: `https://cdn.example.com/${i}.jpg`, type: 'image' })))).code, 'invalid');
+  await rejects(e.validate({ platform: 'threads', post: { text: 'm', media: [{ url: 'https://cdn.example.com/v.webm', type: 'video' }] } }), 'invalid');
+  const long = await e.validate({ platform: 'threads', post: { text: 'x'.repeat(501) } });
+  assert.equal(long.ok, false);
+  assert.match(long.errors[0], /500/);
+  assert.deepEqual(await e.validate({ platform: 'threads', post: { text: 'ok', media: [{ url: 'https://cdn.example.com/v.MP4?sig=1', type: 'video' }] } }), { ok: true });
+  assert.equal(requests.length, 0);
+});
+
+test('Threads errors: a refused container failed, a 5xx publish unclear, a rate-limited publish retry', async () => {
+  const e = engine();
+  const post = { text: 'hi' };
+  route(new RegExp(`POST ${TH}/v1\\.0/1789/threads$`), () => json({ error: { message: 'bad', code: 100 } }, 400));
+  const refused = await e.publish({ channel: th, post });
+  assert.equal(refused.status, 'failed', 'a container is invisible: nothing went live');
+
+  const ready = () => {
+    route(new RegExp(`POST ${TH}/v1\\.0/1789/threads$`), () => json({ id: 'c9' }));
+    route(new RegExp(`GET ${TH}/v1\\.0/c9\\?fields=status`), () => json({ status: 'FINISHED' }));
+  };
+  reset();
+  ready();
+  route(new RegExp(`POST ${TH}/v1\\.0/1789/threads_publish`), () => json({ error: { message: 'oops', code: 2 } }, 500));
+  assert.equal((await e.publish({ channel: th, post })).status, 'unclear');
+  assert.equal(requests.filter((x) => /threads_publish/.test(x.url)).length, 1, 'never sent twice');
+
+  reset();
+  ready();
+  route(new RegExp(`POST ${TH}/v1\\.0/1789/threads_publish`), () => json({ error: { message: 'Application request limit reached', code: 4 } }, 400));
+  const rl = await e.publish({ channel: th, post });
+  assert.equal(rl.status, 'retry');
+  assert.equal(rl.reason, 'rate_limit');
+
+  reset();
+  route(new RegExp(`POST ${TH}/v1\\.0/1789/threads$`), () => json({ error: { message: 'Error validating access token: Session has expired', code: 190 } }, 400));
+  assert.equal((await e.publish({ channel: th, post })).code, 'refresh_token');
+
+  reset();
+  ready();
+  route(new RegExp(`GET ${TH}/v1\\.0/c9\\?fields=status`), () => json({ status: 'ERROR', error_message: 'FAILED_DOWNLOADING_VIDEO' }));
+  const media = await e.publish({ channel: th, post });
+  assert.equal(media.status, 'failed');
+  assert.equal(media.code, 'bad_body');
+  assert.equal(requests.filter((x) => /threads_publish/.test(x.url)).length, 0);
+});
+
+test('refreshToken Threads: the long-lived token refreshes itself, and its new value is never echoed', async () => {
+  route(new RegExp(`GET ${TH}/refresh_access_token\\?grant_type=th_refresh_token&access_token=th-long$`), () => json({ access_token: 'th-long-2-0123456789', expires_in: 5183944 }));
+  route(new RegExp(`GET ${TH}/v1\\.0/me\\?fields=id,username`), () => json({ id: '1789', username: 'thtester' }));
+  const t = await engine().refreshToken({ channel: th });
+  assert.equal(t.accessToken, 'th-long-2-0123456789');
+  assert.equal(t.refreshToken, 'th-long-2-0123456789');
+  assert.ok(t.expiresAt > Date.now() + 57 * 86400_000);
+  // Meta may hand back the same string with a later expiry: still a refresh on Threads.
+  reset();
+  route(new RegExp(`GET ${TH}/refresh_access_token`), () => json({ access_token: 'th-long', expires_in: 5183944 }));
+  thMe();
+  assert.equal((await engine().refreshToken({ channel: th })).accessToken, 'th-long');
+  // A refusal asks for a reconnect or says the refresh failed, with fixed text.
+  reset();
+  route(new RegExp(`GET ${TH}/refresh_access_token`), () => json({ error: { message: 'Error validating access token th-long', code: 190 } }, 400));
+  await assert.rejects(engine().refreshToken({ channel: th }), (err) => err.name === 'EngineError' && !err.message.includes('th-long'));
+});
+
+test('Threads lookups: live needs a published thread; metrics come from its insights', async () => {
+  route(new RegExp(`GET ${TH}/v1\\.0/t1\\?fields=id,permalink,media_type,timestamp&access_token=th-long$`), () => json({ id: 't1', permalink: 'https://www.threads.net/@thtester/post/ABC', media_type: 'TEXT_POST', timestamp: '2026-11-30T10:00:00+0000' }));
+  route(new RegExp(`GET ${TH}/v1\\.0/c1\\?fields=id,permalink`), () => json({ id: 'c1' }));
+  route(new RegExp(`GET ${TH}/v1\\.0/gone\\?`), () => json({ error: { message: 'Object does not exist', code: 100 } }, 400));
+  const e = engine();
+  assert.deepEqual(await e.checkStatus({ channel: th, externalId: 't1' }), { status: 'live', url: 'https://www.threads.net/@thtester/post/ABC' });
+  assert.equal((await e.checkStatus({ channel: th, externalId: 'c1' })).status, 'unknown', 'an unpublished container is not live');
+  assert.equal((await e.checkStatus({ channel: th, externalId: 'gone' })).status, 'unknown', 'never missing');
+  route(new RegExp(`GET ${TH}/v1\\.0/t1/insights\\?metric=likes,replies&`), () => json({ data: [{ name: 'likes', period: 'lifetime', values: [{ value: 12 }] }, { name: 'replies', period: 'lifetime', total_value: { value: 4 } }] }));
+  route(new RegExp(`GET ${TH}/v1\\.0/t9/insights`), () => json({ error: { message: 'no', code: 10 } }, 400));
+  assert.deepEqual(await e.fetchMetrics({ channel: th, externalIds: ['t1', 't9'] }), { t1: { likes: 12, comments: 4 } });
+});
+
+test('per-call app: a Threads connect and publish use the call\'s Threads app, and its secret is never returned', async () => {
+  const app = { clientId: '99887766', clientSecret: 'ThreadsAppSecret0123456789abcdef' };
+  const e = engine({ ENGINE_SECRET: env.ENGINE_SECRET });
+  const start = await e.connectStart({ platform: 'threads', redirectUri: redirect('threads'), app });
+  const q = query(start.step.url);
+  assert.equal(q.client_id, '99887766');
+  route(new RegExp(`GET ${TH}/oauth/access_token`), (r) => {
+    assert.equal(query(r.url).client_secret, app.clientSecret);
+    return json({ error: { message: `bad code for ${app.clientSecret}`, code: 100 } }, 400);
+  });
+  await assert.rejects(e.connectStep({ platform: 'threads', redirectUri: redirect('threads'), context: start.context, answer: { code: 'c', state: q.state } }), (err) => {
+    assert.equal(err.code, 'platform');
+    assert.ok(!err.message.includes(app.clientSecret));
+    return true;
+  });
+  assert.equal((await e.publish({ channel: th, post: { text: 'hi' }, app: { clientId: 'abc', clientSecret: app.clientSecret } })).code, 'invalid', 'a Threads app id is numeric');
+});
+
+test('Threads review fixes: response_type on the login, https callbacks only, numeric ids, no id is not published', async () => {
+  const e = engine();
+  const start = await e.connectStart({ platform: 'threads', redirectUri: redirect('threads') });
+  assert.equal(query(start.step.url).response_type, 'code');
+  // Postiz would send a non-https callback through a third-party redirector.
+  await rejects(e.connectStart({ platform: 'threads', redirectUri: 'http://localhost:8787/integrations/social/threads' }), 'invalid');
+  assert.equal((await e.publish({ channel: { ...th, externalId: '1789/threads?auto_publish_text=true&x=' }, post: { text: 'hi' } })).code, 'invalid');
+  assert.equal((await e.publish({ channel: { ...th, externalId: 'me' }, post: { text: 'hi' } })).code, 'invalid');
+  assert.equal(requests.length, 0);
+  // threads_publish answered 200 without an id: the post may be live, but it cannot be named.
+  route(new RegExp(`POST ${TH}/v1\\.0/1789/threads$`), () => json({ id: 'c5' }));
+  route(new RegExp(`GET ${TH}/v1\\.0/c5\\?fields=status`), () => json({ status: 'FINISHED' }));
+  route(new RegExp(`POST ${TH}/v1\\.0/1789/threads_publish`), () => json({}));
+  route(new RegExp(`GET ${TH}/v1\\.0/undefined\\?`), () => json({ error: { message: 'no', code: 100 } }, 400));
+  const r = await e.publish({ channel: th, post: { text: 'hi' } });
+  assert.equal(r.status, 'unclear');
+  assert.equal(requests.filter((x) => /threads_publish/.test(x.url)).length, 1);
 });

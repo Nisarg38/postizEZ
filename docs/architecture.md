@@ -92,7 +92,7 @@ Edits (`update_post`, `cancel_post`, `retry_post`) take the same conditional-wri
   | `yup`, `image-to-pdf` (engine only) | Unused import; LinkedIn PDF carousels fail with a clear error |
 
 - The `upstream` GitHub Action checks daily for a new Postiz release. When one appears, it re-vendors, typechecks and builds, then opens a PR titled `postiz → vX.Y.Z (sha)`.
-- Only `src/platforms/index.ts` (and, for Bluesky, Mastodon and LinkedIn, `engine/src/platforms.ts`) imports Postiz providers. Everything else uses its `SocialProvider` interface, so most releases need no code change.
+- Only `src/platforms/index.ts` (and, for Bluesky, Mastodon, LinkedIn and Threads, `engine/src/platforms.ts`) imports Postiz providers. Everything else uses its `SocialProvider` interface, so most releases need no code change.
 
 ## Beyond Postiz: `meta-extras.ts`
 

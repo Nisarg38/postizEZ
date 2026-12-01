@@ -1,5 +1,5 @@
 // Per-call app credentials (added): one call may use a different developer app
-// (X, LinkedIn, Facebook/Instagram) than the engine's own secrets.
+// (X, LinkedIn, Facebook/Instagram, Threads) than the engine's own secrets.
 //
 // Postiz's providers read their app keys from process.env, which is global to
 // the isolate, and a Worker isolate runs many calls at once. So process.env is
@@ -45,7 +45,7 @@ try {
 
 // Every message the engine builds during a call (redact) cuts out that call's app secrets first.
 // The engine's own secrets too, whether or not the call passed an app.
-const ENGINE_SECRETS = ['ENGINE_SECRET', 'X_API_SECRET', 'FACEBOOK_APP_SECRET', 'LINKEDIN_CLIENT_SECRET', 'REDDIT_CLIENT_SECRET'];
+const ENGINE_SECRETS = ['ENGINE_SECRET', 'X_API_SECRET', 'FACEBOOK_APP_SECRET', 'LINKEDIN_CLIENT_SECRET', 'REDDIT_CLIENT_SECRET', 'THREADS_APP_SECRET'];
 useSecrets(() => {
   const s = scope.getStore();
   const own = s ? Object.keys(s).filter((k) => k.endsWith('_SECRET')).map((k) => s[k]) : [];
@@ -60,8 +60,8 @@ export const perCallAppsAvailable = () => isolated;
 export const scoped = (name: string): string | undefined => scope.getStore()?.[name];
 
 /**
- * What each platform's keys look like. Postiz puts Meta's and LinkedIn's
- * client id (and Meta's secret) into URLs unencoded, so those are limited to
+ * What each platform's keys look like. Postiz puts Meta's (Facebook, Instagram,
+ * Threads) and LinkedIn's client id (and Meta's secret) into URLs unencoded, so those are limited to
  * characters that cannot change a URL. LinkedIn's secret goes in a
  * form-encoded body, where any printable character is safe.
  */
@@ -70,6 +70,8 @@ const SHAPE: Record<string, { id: RegExp; secret: RegExp }> = {
   linkedin: { id: /^[A-Za-z0-9_-]{4,128}$/, secret: /^[\x21-\x7e]{8,256}$/ },
   facebook: { id: /^\d{4,32}$/, secret: /^[A-Za-z0-9]{16,128}$/ },
   instagram: { id: /^\d{4,32}$/, secret: /^[A-Za-z0-9]{16,128}$/ },
+  // Threads puts both into URLs unencoded too (its own app id and secret, from Meta's Threads use case).
+  threads: { id: /^\d{4,32}$/, secret: /^[A-Za-z0-9]{16,128}$/ },
 };
 
 /**

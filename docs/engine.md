@@ -10,7 +10,7 @@ It is not the self-host edition. It has no queue, cron, dashboard, MCP server or
 | Storage | R2 (queue, accounts, media) | None |
 | Tokens | Stored in R2 | Passed in with every call, never kept |
 | Retries, schedule | Its cron | The caller |
-| Platforms | Facebook, Instagram, X, Reddit | Facebook, Instagram, X, LinkedIn, Bluesky, Mastodon |
+| Platforms | Facebook, Instagram, X, Reddit | Facebook, Instagram, Threads, X, LinkedIn, Bluesky, Mastodon |
 
 ## Guarantees
 
@@ -60,6 +60,7 @@ A **channel** is `{ platform, externalId, tokens }`, exactly as `connectStep` re
 | LinkedIn | access and refresh token, `expiresAt` | LinkedIn member id |
 | Facebook | the Page token (does not expire) | Page id |
 | Instagram | Postiz's `<page token>___<user token>` pair (does not expire) | Instagram account id |
+| Threads | the long-lived token as both `accessToken` and `refreshToken` (Postiz's convention: it refreshes itself), `expiresAt` (about 58 days) | Threads user id |
 | Mastodon | access token; `extra.instance` is the server, e.g. `https://mastodon.social` | `<id>@<server>` |
 | Bluesky | `extra.service`, `extra.identifier`, `extra.appPassword` (Postiz signs in with the app password on every post) | the account's DID |
 
@@ -88,6 +89,8 @@ How Postiz's errors map, in this order:
 7. A network error before any publishing request → `retry/network`.
 8. `BadBody` → `failed/bad_body`.
 
+A provider that reports the post done without its id (say, a publishing write answered without one) gives `unclear`: the post may be live, but there is no id to return.
+
 A failure after an earlier step already published part of the post (say, the first of two Facebook stories) is `unclear`, never `failed`. If that failure is a rate limit, the result is `pending` instead.
 
 To tell these cases apart, the engine counts each call's requests per provider step. A write counts as *publishing* unless it matches a known harmless endpoint, by parsed host and path (`harmlessWrite` in `engine/src/platforms.ts`). Harmless endpoints are:
@@ -96,6 +99,7 @@ To tell these cases apart, the engine counts each call's requests per provider s
 - media uploads and LinkedIn's upload registration
 - unpublished Facebook photos
 - Instagram containers, which stay invisible until `media_publish`
+- Threads containers (text, media, carousel items and carousels), which stay invisible until `threads_publish`, unless the request asks for `auto_publish_text`
 - a Facebook Reel's `start` and its cover
 
 Unknown writes count as publishing, which errs towards `unclear`. A publishing write that went through in the first step (for example a Facebook Reel's `finish`) marks the post as partly live, so a later failure is never `retry`. X's media uploads go through `node:https` and are not counted; they don't publish anything, and X's creates go through `fetch` and are counted.
@@ -110,14 +114,14 @@ X articles (`post_type: article`) need `article_status: published`. Postiz creat
 
 A post is looked up **only by its `externalId`**. Without one (an `unclear` publish that returned no id), the answer is always `unknown`: a search by text cannot tell a post from another one with the same words (platforms restyle text, links and mentions, and an account may post the same caption twice), so it can prove neither that the post is live nor that it is not. `text` and `since` are accepted for compatibility and not used.
 
-By `externalId`, every answer must come directly (a redirect, even within the server, is `unknown`) with a single JSON media type (a problem document, `application/problem+json`, is an error, and so are repeated `Content-Type` headers and any body shaped like one: a numeric `status`, or a `title` or `detail`), and not carry an error alongside it. For `live` it must be the post itself, not just a matching id: X the tweet's id and text; Mastodon the status's id, content and time, posted by this account; Bluesky a feed-post record with that URI; Facebook the id and creation time; Instagram the id, media type and time; LinkedIn the id and author.
+By `externalId`, every answer must come directly (a redirect, even within the server, is `unknown`) with a single JSON media type (a problem document, `application/problem+json`, is an error, and so are repeated `Content-Type` headers and any body shaped like one: a numeric `status`, or a `title` or `detail`), and not carry an error alongside it. For `live` it must be the post itself, not just a matching id: X the tweet's id and text; Mastodon the status's id, content and time, posted by this account; Bluesky a feed-post record with that URI; Facebook the id and creation time; Instagram the id, media type and time; Threads the id, media type and time (an unpublished container has none); LinkedIn the id and author.
 
 | Platform | Endpoint | `missing` only for | Otherwise |
 |---|---|---|---|
 | Mastodon | `GET /api/v1/statuses/:id` | never: Mastodon answers the same `404` for a deleted status and for one the token may not see (another account's private status), and an id does not say whose status it is | `live` if the status with that id comes back |
 | Bluesky | `com.atproto.repo.getRecord` on the account's PDS | never: `RecordNotFound` says the record is not on that server now, not where an unclear write went (an account can move to another PDS between the publish and the check) | `live` if the record with that URI comes back |
 | X | `GET /2/tweets/:id` (signed and sent by the engine itself, so status and media type are checked) | a direct `200` whose body is only `errors`: exactly one `resource-not-found` problem (`api.twitter.com` or `api.x.com` URI) whose `resource_id` and `value` are that tweet id (`parameter` `id`), and nothing else (no `data`, no top-level error, title or detail) | `live` if the tweet with that id comes back |
-| Facebook, Instagram, LinkedIn | the post by id | never: their not-found errors also cover posts the token cannot read (Graph code 100: "does not exist, cannot be loaded due to missing permissions") | `live` if the post with that id comes back; on LinkedIn only with `lifecycleState` `PUBLISHED`; on Facebook only if it is published (`is_published` for a Page post; for a video or Reel, `published` and a complete publishing phase, since a Reel has its id from upload) |
+| Facebook, Instagram, Threads, LinkedIn | the post by id | never: their not-found errors also cover posts the token cannot read (Graph code 100: "does not exist, cannot be loaded due to missing permissions") | `live` if the post with that id comes back; on LinkedIn only with `lifecycleState` `PUBLISHED`; on Facebook only if it is published (`is_published` for a Page post; for a video or Reel, `published` and a complete publishing phase, since a Reel has its id from upload) |
 
 Bluesky: the engine resolves the account's DID to its current PDS (`did:plc` through `plc.directory`, `did:web` through its domain) and reads from that server, because the SDK writes to the PDS named in the DID document, which may not be the server the account logs in through. The DID document must pass the SDK's own checks (`isValidDidDoc`, `getPdsEndpoint`) and name exactly one public `https` PDS, else the answer is `unknown`. Bluesky lookups never follow a redirect.
 
@@ -129,7 +133,7 @@ Each step is a `redirect`, a `form`, a `choose` (pick one, or several when it sa
 
 | Platform | Steps |
 |---|---|
-| X, LinkedIn | `redirect` → `done` |
+| X, LinkedIn, Threads | `redirect` → `done` |
 | Bluesky | `form` (handle, app password, optional server) → `done` |
 | Mastodon | `form` (server) → `redirect` → `done` |
 | Facebook, Instagram | `redirect` → `choose` (the Page or Instagram account) → `done` |
@@ -138,7 +142,7 @@ After a `redirect`, the platform sends the browser back to `redirectUri`; pass i
 
 A `choose` with `multiple: true` (Facebook Pages, Instagram accounts) lets the person connect several options from one login: answer its `context` once per option chosen, each time with `{ choice: <option id> }`. Each answer returns that option's own `done`, with its own tokens (a Page token per Page) and account, and the context stays valid for the other options until it expires (30 minutes). The caller decides what to store; to connect all or none, collect every `done` before storing any.
 
-`redirectUri` must be `https://<your app>/integrations/social/<platform>` (Postiz builds each platform's redirect from the part before `/integrations/social/`), with no query string, and must be registered in the platform app. `http://` is accepted only for `localhost`.
+`redirectUri` must be `https://<your app>/integrations/social/<platform>` (Postiz builds each platform's redirect from the part before `/integrations/social/`), with no query string, and must be registered in the platform app. `http://` is accepted only for `localhost`, and never for Threads (Postiz would route a non-https callback through a third-party redirector).
 
 Mastodon: the engine registers an app on the person's server during the first step. The server name must be a public host name (no IP addresses, ports or internal names). Workers cannot reach private networks in any case.
 
@@ -159,9 +163,10 @@ By default the platform app keys are the engine's secrets (see [Deploy](#deploy)
 | X | API key / API secret | everything (X signs every request with the app, OAuth 1.0a) |
 | LinkedIn | client id / client secret | connect, `refreshToken` |
 | Facebook, Instagram | Meta app id / app secret | connect (publishing uses the Page token; `app` is accepted and only binds a `pending` blob) |
+| Threads | Threads app id / Threads app secret (Meta shows them under the Threads use case, apart from the Facebook app's) | connect, `refreshToken` |
 | Bluesky, Mastodon | none | `app` is refused (`invalid`): Bluesky uses an app password, and Mastodon registers an app on each server during connect |
 
-The keys must have the platform's shape, because Postiz puts some of them into URLs unencoded: X `[A-Za-z0-9_-]` (key 8+, secret 16+ characters); LinkedIn client id `[A-Za-z0-9_-]`, secret any printable ASCII (8+); Meta app id digits, secret `[A-Za-z0-9]` (16+). Meta's token exchange carries the secret in its URL, as Meta's API requires, exactly as with the engine's own keys.
+The keys must have the platform's shape, because Postiz puts some of them into URLs unencoded: X `[A-Za-z0-9_-]` (key 8+, secret 16+ characters); LinkedIn client id `[A-Za-z0-9_-]`, secret any printable ASCII (8+); Meta app id (Facebook, Instagram and Threads) digits, secret `[A-Za-z0-9]` (16+). Meta's token exchange carries the secret in its URL, as Meta's API requires, exactly as with the engine's own keys.
 
 `app` is optional on `publish`, `continuePublish`, `checkStatus`, `refreshToken`, `connectStart`, `connectStep` and `fetchMetrics`. Without it (the field left out), behaviour is exactly as before; `app: null` or any malformed value is refused (`invalid`), never treated as "use the engine's keys". With it, the engine's own keys for that platform are not needed.
 
@@ -215,6 +220,7 @@ Methods that return tokens or steps throw when they cannot. Over RPC the caller 
 | Mastodon | `favourites_count` | `replies_count` |
 | Facebook | reactions | comments |
 | Instagram | `like_count` | `comments_count` |
+| Threads | `likes` insight | `replies` insight (both need `threads_manage_insights`) |
 | LinkedIn | not supported (needs a restricted API scope) | |
 
 Posts that cannot be read (deleted, no access) are left out of the result.
@@ -231,7 +237,7 @@ The first version of this interface could not express everything the providers d
 6. `redirectUri` must end in `/integrations/social/<platform>`.
 7. `fetchMetrics` throws `EngineError` `not_supported` for platforms without metrics.
 8. `AppCredentials` (`{ clientId, clientSecret }`), and an optional `app?: AppCredentials` on `publish`, `continuePublish`, `checkStatus`, `refreshToken`, `connectStart`, `connectStep` and `fetchMetrics`: a per-call developer app (see [Per-call app credentials](#per-call-app-credentials)).
-9. `checkStatus` looks a post up only by its `externalId`. `text` and `since` are still accepted but unused: without an id the answer is always `unknown`. `missing` comes only from X by id; Mastodon, Bluesky, Facebook, Instagram and LinkedIn by id answer `live` or `unknown`. `live` no longer carries `externalId`.
+9. `checkStatus` looks a post up only by its `externalId`. `text` and `since` are still accepted but unused: without an id the answer is always `unknown`. `missing` comes only from X by id; Mastodon, Bluesky, Facebook, Instagram, Threads and LinkedIn by id answer `live` or `unknown`. `live` no longer carries `externalId`.
 10. (changed) `error`, `warning` and `EngineError` messages are fixed text, never the platform's words (they used to quote what the platform said). (added) `reason` on `failed`, `unclear`, `published` with a `warning`, and `EngineError` (see [Reasons](#reasons)). A call handed a credential it cannot inspect answers `unclear` instead of `published`.
 
 ## Deploy
@@ -243,10 +249,24 @@ npx wrangler secret put ENGINE_SECRET -c engine/wrangler.jsonc     # openssl ran
 npx wrangler secret put FACEBOOK_APP_ID -c engine/wrangler.jsonc   # and FACEBOOK_APP_SECRET
 npx wrangler secret put X_API_KEY -c engine/wrangler.jsonc         # and X_API_SECRET
 npx wrangler secret put LINKEDIN_CLIENT_ID -c engine/wrangler.jsonc  # and LINKEDIN_CLIENT_SECRET
+npx wrangler secret put THREADS_APP_ID -c engine/wrangler.jsonc    # and THREADS_APP_SECRET (see Threads below)
 npm run deploy:engine
 ```
 
 Bluesky and Mastodon need no app keys. A platform's keys may be left out if every call for it passes its own `app`. In each platform app, register `https://<your app>/integrations/social/<platform>` as the redirect URL, where `<your app>` is the calling Worker's public address.
+
+### Threads
+
+Threads is a separate Meta product with its own app id and secret: in the Meta app dashboard, add the **Access the Threads API** use case; its settings show the Threads app id and secret (`THREADS_APP_ID`, `THREADS_APP_SECRET`), which differ from the Facebook app's. There:
+
+- Register `https://<your app>/integrations/social/threads` as a **Redirect Callback URL** (and, if asked, the uninstall and delete callbacks).
+- Postiz asks for `threads_basic`, `threads_content_publish`, `threads_manage_replies` and `threads_manage_insights`; add all four to the use case. In development mode only the app's Threads testers can connect (each accepts the invite under Threads → Settings → Account → Website permissions); anyone else needs App Review for each permission.
+
+Postiz's Threads provider sends a file as a video when its URL contains `.mp4` and as an image otherwise, so the engine refuses a video whose URL lacks `.mp4` and an image whose URL has it (`invalid`, before anything is sent). A Threads channel's `externalId` must be its numeric user id (Postiz puts it into request paths). Up to 20 items make a carousel; text is up to 500 characters. Only the first post is published: Threads replies (`thread` in the self-host edition) are not part of the engine's API.
+
+The Threads token lasts 60 days and can be refreshed once it is a day old. Call `refreshToken` before `expiresAt`: an expired token cannot be refreshed, and the channel must reconnect.
+
+Threads is engine-only: the self-host edition would drop a post's `thread` items (Postiz's Threads `postPending` publishes only the first post) and its setup, dashboard and playbook have no Threads steps yet.
 
 Deploying does not give the engine an address: `wrangler deploy` reports no URL. Keep `workers_dev`, `preview_urls` and the absence of routes as they are.
 
@@ -276,4 +296,4 @@ The calling Worker needs a compatibility date of 2026-04-21 or later (or the `en
 - `npm test` runs `test/engine.test.mjs`: the engine is bundled with esbuild the way wrangler bundles it, and every network call (including X's `node:https` calls) is answered by the test. Nothing reaches a real platform.
 - `npm run build:engine` is the dry-run deploy CI runs.
 - To try it in `workerd`, run it next to a small caller: `npx wrangler dev -c ../caller/wrangler.jsonc -c engine/wrangler.jsonc`, with `ENGINE_SECRET` in `engine/.dev.vars`.
-- Shared code lives in `src/platforms/` (`publish.ts`: one publish attempt; `index.ts`: the provider registry). The engine adds Bluesky, Mastodon and LinkedIn with `registerProviders`; the self-host edition's platform list does not change. Never edit `upstream/vendor/`.
+- Shared code lives in `src/platforms/` (`publish.ts`: one publish attempt; `index.ts`: the provider registry). The engine adds Bluesky, Mastodon, LinkedIn and Threads with `registerProviders`; the self-host edition's platform list does not change. Never edit `upstream/vendor/`.
