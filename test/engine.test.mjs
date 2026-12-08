@@ -255,6 +255,23 @@ test('connect LinkedIn: OAuth redirect, then done with a refresh token', async (
   await rejects(e.connectStep({ platform: 'linkedin', redirectUri: redirect('linkedin'), context: start.context, answer: { error: 'user_cancelled_login', state: q.state } }), 'platform');
 });
 
+test('connect LinkedIn: asks only for the basic scopes, and connects without a refresh token or a username', async () => {
+  // TODO(linkedin-advertising-api): when the four Advertising API scopes are uncommented in
+  // engine/src/platforms.ts, change this test to expect them.
+  const e = engine();
+  const start = await e.connectStart({ platform: 'linkedin', redirectUri: redirect('linkedin') });
+  const q = query(start.step.url);
+  assert.deepEqual(q.scope.split(' '), ['openid', 'profile', 'w_member_social']);
+  route(/POST https:\/\/www\.linkedin\.com\/oauth\/v2\/accessToken/, () => json({ access_token: 'li-access', expires_in: 5184000, scope: 'openid,profile,w_member_social' }));
+  route(/GET https:\/\/api\.linkedin\.com\/v2\/userinfo/, () => json({ sub: 'abc123', name: 'Li Tester' }));
+  // Without r_basicprofile LinkedIn refuses /v2/me.
+  route(/GET https:\/\/api\.linkedin\.com\/v2\/me/, () => json({ status: 403, serviceErrorCode: 100, message: 'Not enough permissions to access: me.GET.NO_VERSION' }, 403));
+  const done = await e.connectStep({ platform: 'linkedin', redirectUri: redirect('linkedin'), context: start.context, answer: { code: 'li-code', state: q.state } });
+  assert.equal(done.step.kind, 'done');
+  assert.equal(done.step.tokens.accessToken, 'li-access');
+  assert.equal(done.step.account.externalId, 'abc123');
+});
+
 test('connect Bluesky: app-password form, re-asked on a bad answer, then done', async () => {
   const e = engine();
   const start = await e.connectStart({ platform: 'bluesky', redirectUri: redirect('bluesky') });
