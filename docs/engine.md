@@ -256,6 +256,8 @@ npm run deploy:engine
 
 Bluesky and Mastodon need no app keys. A platform's keys may be left out if every call for it passes its own `app`. In each platform app, register `https://<your app>/integrations/social/<platform>` as the redirect URL, where `<your app>` is the calling Worker's public address.
 
+**LinkedIn scopes (temporary).** The engine asks LinkedIn only for `openid`, `profile` and `w_member_social`, the scopes a new app gets from the "Sign In with LinkedIn using OpenID Connect" and "Share on LinkedIn" products. LinkedIn refuses the whole sign-in ("Bummer, something went wrong") if any requested scope is missing from the app. Postiz's other four (`r_basicprofile`, `rw_organization_admin`, `w_organization_social`, `r_organization_social`) come only with the Advertising API product, which LinkedIn must approve; they are commented out in `engine/src/platforms.ts` (search `TODO(linkedin-advertising-api)`). Until then a LinkedIn channel has no username, and LinkedIn usually sends no refresh token, so it must be reconnected when its token expires (about 60 days). Once approved: uncomment them, update the test of the same name, deploy, and reconnect LinkedIn channels.
+
 ### Threads
 
 Threads is a separate Meta product with its own app id and secret: in the Meta app dashboard, add the **Access the Threads API** use case; its settings show the Threads app id and secret (`THREADS_APP_ID`, `THREADS_APP_SECRET`), which differ from the Facebook app's. There:

@@ -1,5 +1,6 @@
 // The engine's platforms: the self-host edition's Postiz providers plus
-// Bluesky, Mastodon (any server), LinkedIn and Threads, all vendored unmodified.
+// Bluesky, Mastodon (any server), LinkedIn and Threads, all vendored unmodified
+// (LinkedIn's scope list is narrowed below by a subclass, not by an edit).
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { BlueskyProvider } from '@gitroom/nestjs-libraries/integrations/social/bluesky.provider';
 import { MastodonCustomProvider } from '@gitroom/nestjs-libraries/integrations/social/mastodon.custom.provider';
@@ -11,10 +12,35 @@ import { EngineError, remember, taint } from './errors';
 import { wordsOf, type Signal } from './reasons';
 import type { ChannelRef, Platform } from './types';
 
+/**
+ * LinkedIn, asking only for the scopes a new LinkedIn app is given: sign-in (OpenID Connect) and
+ * "Share on LinkedIn". LinkedIn refuses the whole sign-in ("Bummer, something went wrong") if any
+ * requested scope is missing from the app, and the other four come only with the Advertising API
+ * product, which LinkedIn must approve. Without them: no LinkedIn username on the channel (/v2/me
+ * needs r_basicprofile), and LinkedIn usually sends no refresh token, so a channel must be
+ * reconnected when its token expires (about 60 days).
+ *
+ * TODO(linkedin-advertising-api): once LinkedIn approves the app's Advertising API request,
+ * uncomment the four scopes below (or delete this class and register LinkedinProvider again),
+ * run the tests, deploy, and reconnect LinkedIn channels so their tokens carry the new scopes.
+ * postizEZ-cloud's preflight warns on every deploy while this marker is here.
+ */
+class LinkedinBasicProvider extends LinkedinProvider {
+  override scopes = [
+    'openid',
+    'profile',
+    'w_member_social',
+    // 'r_basicprofile',
+    // 'rw_organization_admin',
+    // 'w_organization_social',
+    // 'r_organization_social',
+  ];
+}
+
 registerProviders({
   bluesky: () => new BlueskyProvider() as unknown as SocialProvider,
   mastodon: () => new MastodonCustomProvider() as unknown as SocialProvider,
-  linkedin: () => new LinkedinProvider() as unknown as SocialProvider,
+  linkedin: () => new LinkedinBasicProvider() as unknown as SocialProvider,
   threads: () => new ThreadsProvider() as unknown as SocialProvider,
 });
 // Threads has its own app id and secret (Meta's "Threads" use case), not the Facebook app's.
