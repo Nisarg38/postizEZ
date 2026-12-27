@@ -5,9 +5,10 @@
 // when Postiz adds the feature upstream; until then, removing a section only
 // removes that feature.
 //
-//   1. Tags          Instagram location_id + user_tags, Facebook place
+//   1. Tags          Instagram location_id + user_tags + audio (a song on a reel), Facebook place
 //   2. Reels         Facebook videos through the Reels API, with the custom cover
 //   3. Editing       a published Facebook post or reel
+//   4. Songs         search the audio Meta lets apps put on Instagram reels
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Account, Media, Post } from '../storage';
 
@@ -52,6 +53,7 @@ export async function fetchHook(req: Request): Promise<Request> {
       const reel = type === 'REELS';
       url.searchParams.set('user_tags', JSON.stringify(s.user_tags.map((t: any) => (reel ? { username: t.username } : { username: t.username, x: t.x ?? 0.5, y: t.y ?? 0.5 }))));
     }
+    if (s.audio && type === 'REELS') url.searchParams.set('audio_configuration', JSON.stringify(s.audio));
     return new Request(url, req);
   }
 
@@ -69,7 +71,7 @@ export async function fetchHook(req: Request): Promise<Request> {
 }
 
 /** Problems with the tag settings, for validatePost. */
-export function checkTags(platform: string, settings: Record<string, any> = {}): string[] {
+export function checkTags(platform: string, settings: Record<string, any> = {}, media: Media[] = []): string[] {
   const out: string[] = [];
   const id = (v: unknown) => /^\d{3,25}$/.test(String(v));
   if (platform === 'instagram') {
@@ -80,7 +82,17 @@ export function checkTags(platform: string, settings: Record<string, any> = {}):
         [t.x, t.y].every((c) => c === undefined || (typeof c === 'number' && c >= 0 && c <= 1)));
       if (!ok) out.push('settings.user_tags must be up to 20 of {username, x?, y?} with x and y between 0 and 1');
     }
+    if (settings.audio !== undefined) {
+      const a = settings.audio;
+      const volume = (v: unknown) => v === undefined || (Number.isInteger(v) && (v as number) >= 1 && (v as number) <= 100);
+      // The id must be a string: these ids can be too long for a JSON number.
+      const ok = a && typeof a === 'object' && typeof a.audio_id === 'string' && id(a.audio_id) && volume(a.audio_volume) && volume(a.video_volume) &&
+        Object.keys(a).every((k) => ['audio_id', 'audio_volume', 'video_volume'].includes(k));
+      if (!ok) out.push('settings.audio must be {audio_id:"<id from search_audio>", audio_volume?, video_volume?} with volumes from 1 to 100');
+      if (media.length !== 1 || !isVideo(media[0]) || settings.post_type === 'story') out.push('settings.audio works only on a reel (a single video)');
+    }
   }
+  if (platform === 'facebook' && settings.audio !== undefined) out.push("settings.audio is Instagram only: Facebook's API can't add a song");
   if (platform === 'facebook' && settings.place !== undefined && !id(settings.place)) out.push('settings.place must be the numeric id of a Facebook Page with a location');
   return out;
 }
@@ -168,4 +180,16 @@ export async function editPublished(account: Pick<Account, 'platform' | 'token'>
   // Feed posts have "<page>_<post>" ids and a message; videos and reels have a bare id and a description.
   if (postId.includes('_')) await graph(postId, account.token, { message: text });
   else await graph(postId, account.token, { description: text });
+}
+
+// ── 4. Songs for Instagram reels ─────────────────────────────────────────────
+// Remove when Postiz can search and attach Instagram audio. Meta returns only
+// audio cleared for third-party apps, which can differ from the Instagram app.
+
+export async function searchAudio(account: Pick<Account, 'internalId' | 'token'>, query?: string, type: 'music' | 'original_sound' = 'music') {
+  const { audio } = await graph('ig_audio', account.token, { audio_type: type, user_id: account.internalId, search_query: query || undefined }, 'GET');
+  return (audio || []).map((a: any) => ({
+    audio_id: String(a.audio_id), title: a.title, artist: a.display_artist ?? a.ig_username,
+    seconds: a.duration_in_ms ? Math.round(a.duration_in_ms / 1000) : undefined, preview: a.download_url ?? a.on_platform_audio_preview_link ?? undefined,
+  }));
 }

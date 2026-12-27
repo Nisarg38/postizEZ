@@ -7,7 +7,7 @@ import {
 } from './auth';
 import { PLATFORMS, appKeys, configured, validatePost, withDefaults } from './platforms';
 import { deletePublished } from './platforms/delete';
-import { editPublished } from './platforms/meta-extras';
+import { editPublished, searchAudio } from './platforms/meta-extras';
 import { publishOne, refreshAccount } from './scheduler';
 import {
   type Account, type Found, type Media, type Post, type PostStatus, STATUSES,
@@ -58,7 +58,7 @@ const postInput: Schema = {
   settings: {
     type: 'object',
     description:
-      'Platform options, passed to Postiz unchanged. reddit (required): {subreddit:[{value:{subreddit,title,type:"self"|"link"|"media",is_flair_required:false}}]}; facebook: {post_type:"post"|"story", title (video title), url (link preview card, text posts), place:"<Page id of a place>", as_reel:false (a single video normally posts as a Reel with media[0].thumbnail as cover)}; instagram: {post_type:"post"|"story"} (default "post"), collaborators:[{label:"username"}] (up to 3), is_trial_reel:true + graduation_strategy:"MANUAL"|"SS_PERFORMANCE" (single video only), location_id:"<Page id of a place>", user_tags:[{username, x?, y?}] (x,y 0-1 on images); x: {who_can_reply_post:"everyone"|"following"|"mentionedUsers"|"subscribers"|"verified"} (default "everyone")',
+      'Platform options, passed to Postiz unchanged. reddit (required): {subreddit:[{value:{subreddit,title,type:"self"|"link"|"media",is_flair_required:false}}]}; facebook: {post_type:"post"|"story", title (video title), url (link preview card, text posts), place:"<Page id of a place>", as_reel:false (a single video normally posts as a Reel with media[0].thumbnail as cover)}; instagram: {post_type:"post"|"story"} (default "post"), collaborators:[{label:"username"}] (up to 3), is_trial_reel:true + graduation_strategy:"MANUAL"|"SS_PERFORMANCE" (single video only), location_id:"<Page id of a place>", user_tags:[{username, x?, y?}] (x,y 0-1 on images), audio:{audio_id (from search_audio), audio_volume?, video_volume?} (a song on a reel; volumes 1-100); x: {who_can_reply_post:"everyone"|"following"|"mentionedUsers"|"subscribers"|"verified"} (default "everyone")',
   },
   idempotencyKey: {
     type: 'string',
@@ -204,6 +204,24 @@ export const OPERATIONS: Record<string, Operation> = {
     perm: 'read', tool: 'get_post', description: 'One post with its status, live URL or error', input: idInput, required: ['id'],
     async run(ctx, args: { id: string }) {
       return (await visiblePost(ctx, args.id)).value;
+    },
+  },
+  searchAudio: {
+    perm: 'read', tool: 'search_audio',
+    description: 'Find a song or original sound to put on an Instagram reel (settings.audio). Lists only what Meta clears for apps, which can differ from the Instagram app. Without a query: what is trending.',
+    input: {
+      account: { type: 'string', description: 'Instagram account id from list_accounts' },
+      query: { type: 'string', description: 'Title or artist' },
+      type: { enum: ['music', 'original_sound'], description: 'Default music' },
+    },
+    required: ['account'],
+    async run(ctx, args: { account: string; query?: string; type?: 'music' | 'original_sound' }) {
+      assertAccount(ctx.who, args.account);
+      const account = (await getJSON<Account>(ctx.bucket, `accounts/${args.account}.json`))?.value;
+      if (!account) throw new HttpError(404, `account "${args.account}" is not connected`);
+      if (account.platform !== 'instagram') throw new HttpError(400, 'songs can only be added to Instagram reels');
+      if (args.type !== undefined && !['music', 'original_sound'].includes(args.type)) throw new HttpError(400, 'type must be music or original_sound');
+      return { audio: await searchAudio(account, args.query === undefined ? undefined : String(args.query), args.type) };
     },
   },
 
