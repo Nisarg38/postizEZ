@@ -196,5 +196,19 @@ test('Meta extras: tag settings are validated, and edit_published needs a live F
   const edit = await api('editPublished', { id: ok.json.id, text: 'new' });
   assert.equal(edit.status, 409, 'a scheduled post is not live yet');
   const tools = (await mcp('tools/list')).json.result.tools.map((t) => t.name);
-  assert.ok(tools.includes('edit_published'));
+  for (const t of ['edit_published', 'search_audio', 'get_insights']) assert.ok(tools.includes(t), t);
+});
+
+test('a reel with a song, a poll and the AI label passes every check; mistakes are named', async () => {
+  const reel = (settings, account = 'instagram:2') => api('schedule', { account, text: 'Camp or final?', media: [{ url: 'https://example.com/v.mp4', type: 'video' }], settings, at: '2099-01-01T00:00:00Z' });
+  const ok = await reel({ audio: { id: '587784541076604', audio_volume: 60, video_volume: 100 }, poll: ['CAMP', 'NAVJIVAN'], is_ai_generated: true });
+  assert.equal(ok.status, 200, ok.text);
+  assert.equal((await api('insights', { id: ok.json.id })).status, 409, 'a scheduled post has no numbers yet');
+  const noId = await reel({ audio: { audio_id: '587784541076604' } });
+  assert.equal(noId.status, 400);
+  assert.match(noId.json.error, /audio.*id/);
+  assert.match((await reel({ poll: ['A'] })).json.error, /settings\.poll/);
+  assert.equal((await reel({ is_ai_generated: true }, 'facebook:1')).status, 200);
+  assert.equal((await api('searchAudio', { account: 'facebook:1' })).status, 400);
+  assert.equal((await api('searchAudio', { account: 'instagram:9' })).status, 404);
 });

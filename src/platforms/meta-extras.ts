@@ -5,10 +5,10 @@
 // when Postiz adds the feature upstream; until then, removing a section only
 // removes that feature.
 //
-//   1. Tags          Instagram location_id + user_tags + audio (a song on a reel), Facebook place
+//   1. Tags          Instagram location_id + user_tags + poll, Facebook place, the AI label on both
 //   2. Reels         Facebook videos through the Reels API, with the custom cover
 //   3. Editing       a published Facebook post or reel
-//   4. Songs         search the audio Meta lets apps put on Instagram reels
+//   4. Insights      how a published post is doing
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Account, Media, Post } from '../storage';
 
@@ -53,7 +53,8 @@ export async function fetchHook(req: Request): Promise<Request> {
       const reel = type === 'REELS';
       url.searchParams.set('user_tags', JSON.stringify(s.user_tags.map((t: any) => (reel ? { username: t.username } : { username: t.username, x: t.x ?? 0.5, y: t.y ?? 0.5 }))));
     }
-    if (s.audio && type === 'REELS') url.searchParams.set('audio_configuration', JSON.stringify(s.audio));
+    if (s.is_ai_generated === true) url.searchParams.set('is_ai_generated', 'true');
+    if (s.poll) url.searchParams.set('poll_attachment', pollJson(s.poll));
     return new Request(url, req);
   }
 
@@ -70,8 +71,10 @@ export async function fetchHook(req: Request): Promise<Request> {
   return req;
 }
 
+const pollJson = (options: string[]) => JSON.stringify(Object.fromEntries(options.map((o, i) => [`option_${'abcd'[i]}`, o])));
+
 /** Problems with the tag settings, for validatePost. */
-export function checkTags(platform: string, settings: Record<string, any> = {}, media: Media[] = []): string[] {
+export function checkTags(platform: string, settings: Record<string, any> = {}, post: Pick<Post, 'media'> & { text?: string } = {}): string[] {
   const out: string[] = [];
   const id = (v: unknown) => /^\d{3,25}$/.test(String(v));
   if (platform === 'instagram') {
@@ -82,17 +85,21 @@ export function checkTags(platform: string, settings: Record<string, any> = {}, 
         [t.x, t.y].every((c) => c === undefined || (typeof c === 'number' && c >= 0 && c <= 1)));
       if (!ok) out.push('settings.user_tags must be up to 20 of {username, x?, y?} with x and y between 0 and 1');
     }
-    if (settings.audio !== undefined) {
-      const a = settings.audio;
-      const volume = (v: unknown) => v === undefined || (Number.isInteger(v) && (v as number) >= 1 && (v as number) <= 100);
-      // The id must be a string: these ids can be too long for a JSON number.
-      const ok = a && typeof a === 'object' && typeof a.audio_id === 'string' && id(a.audio_id) && volume(a.audio_volume) && volume(a.video_volume) &&
-        Object.keys(a).every((k) => ['audio_id', 'audio_volume', 'video_volume'].includes(k));
-      if (!ok) out.push('settings.audio must be {audio_id:"<id from search_audio>", audio_volume?, video_volume?} with volumes from 1 to 100');
-      if (media.length !== 1 || !isVideo(media[0]) || settings.post_type === 'story') out.push('settings.audio works only on a reel (a single video)');
-    }
   }
-  if (platform === 'facebook' && settings.audio !== undefined) out.push("settings.audio is Instagram only: Facebook's API can't add a song");
+  if (platform === 'instagram' && settings.poll !== undefined) {
+    const p = settings.poll;
+    const ok = Array.isArray(p) && p.length >= 2 && p.length <= 4 && p.every((o: any) => typeof o === 'string' && o.trim() && [...o].length <= 25) && pollJson(p).length <= 200;
+    if (!ok) out.push('settings.poll must be 2 to 4 answers of up to 25 characters, e.g. ["CAMP","NAVJIVAN"]');
+    if (settings.post_type === 'story') out.push('settings.poll is not available on stories');
+    if (!post.text?.trim()) out.push('settings.poll needs text: the caption is the question');
+  }
+  if (platform === 'facebook' && settings.poll !== undefined) out.push("settings.poll is Instagram only: Facebook's API can't add a poll");
+  if (settings.is_ai_generated !== undefined && (platform === 'instagram' || platform === 'facebook')) {
+    if (typeof settings.is_ai_generated !== 'boolean') out.push('settings.is_ai_generated must be true or false');
+    // Never drop the label silently where Meta has no field for it.
+    else if (settings.is_ai_generated && settings.post_type === 'story') out.push('settings.is_ai_generated is not available on stories');
+    else if (settings.is_ai_generated && platform === 'facebook' && !isFacebookReel(platform, { media: post.media, settings })) out.push('settings.is_ai_generated on Facebook works only on a reel (a single video)');
+  }
   if (platform === 'facebook' && settings.place !== undefined && !id(settings.place)) out.push('settings.place must be the numeric id of a Facebook Page with a location');
   return out;
 }
@@ -142,6 +149,7 @@ export async function publishFacebookReel(
   await graph(`${pageId}/video_reels`, token, {
     upload_phase: 'finish', video_id: videoId, video_state: state,
     description: post.text, title: post.settings?.title ? String(post.settings.title) : undefined, place: post.settings?.place ? String(post.settings.place) : undefined,
+    is_ai_generated: post.settings?.is_ai_generated === true ? 'true' : undefined,
   });
   return { videoId, notes };
 }
@@ -182,14 +190,38 @@ export async function editPublished(account: Pick<Account, 'platform' | 'token'>
   else await graph(postId, account.token, { description: text });
 }
 
-// ── 4. Songs for Instagram reels ─────────────────────────────────────────────
-// Remove when Postiz can search and attach Instagram audio. Meta returns only
-// audio cleared for third-party apps, which can differ from the Instagram app.
+// ── 4. Insights ──────────────────────────────────────────────────────────────
+// Remove when Postiz's postAnalytics returns watch time and reports errors
+// (today it hides them). Meta's numbers can lag by up to 48 hours.
 
-export async function searchAudio(account: Pick<Account, 'internalId' | 'token'>, query?: string, type: 'music' | 'original_sound' = 'music') {
-  const { audio } = await graph('ig_audio', account.token, { audio_type: type, user_id: account.internalId, search_query: query || undefined }, 'GET');
-  return (audio || []).map((a: any) => ({
-    audio_id: String(a.audio_id), title: a.title, artist: a.display_artist ?? a.ig_username,
-    seconds: a.duration_in_ms ? Math.round(a.duration_in_ms / 1000) : undefined, preview: a.download_url ?? a.on_platform_audio_preview_link ?? undefined,
-  }));
+const IG_METRICS = ['views', 'reach', 'likes', 'comments', 'shares', 'saved', 'total_interactions'];
+const IG_REEL_METRICS = [...IG_METRICS, 'ig_reels_avg_watch_time', 'ig_reels_video_view_total_time', 'reels_skip_rate'];
+const FB_REEL_METRICS = ['fb_reels_total_plays', 'blue_reels_play_count', 'post_video_avg_time_watched', 'post_video_view_time', 'post_video_likes_by_reaction_type', 'post_video_social_actions'];
+const FB_POST_METRICS = ['post_media_view', 'post_total_media_view_unique', 'post_reactions_by_type_total', 'post_clicks'];
+
+/** A published post's numbers, by Meta's own metric names, and the metrics Meta refused. Read-only. */
+export async function insights(account: Pick<Account, 'platform' | 'token'>, postId: string, post: Pick<Post, 'media' | 'settings'>) {
+  const ig = account.platform === 'instagram';
+  if (!ig && account.platform !== 'facebook') throw new Error(`insights are not supported for ${account.platform}`);
+  const token = ig ? account.token.split('___')[0] : account.token; // Postiz stores Instagram as "<page token>___<user token>"
+  const names = ig
+    ? post.media?.length === 1 && isVideo(post.media[0]) && post.settings?.post_type !== 'story' ? IG_REEL_METRICS : IG_METRICS
+    : postId.includes('_') ? FB_POST_METRICS : FB_REEL_METRICS;
+  const edge = ig || postId.includes('_') ? 'insights' : 'video_insights';
+  const read = async (metric: string[]) => (await graph(`${postId}/${edge}`, token, { metric: metric.join(',') }, 'GET')).data || [];
+  const unavailable: Record<string, string> = {};
+  let data: any[];
+  try {
+    data = await read(names);
+  } catch {
+    // One metric Meta no longer offers can fail the whole request: ask one by one.
+    const each = await Promise.allSettled(names.map((n) => read([n])));
+    data = each.flatMap((r) => (r.status === 'fulfilled' ? r.value : []));
+    each.forEach((r, i) => { if (r.status === 'rejected') unavailable[names[i]] = r.reason?.message || String(r.reason); });
+    if (Object.keys(unavailable).length === names.length) throw new Error(unavailable[names[0]]);
+  }
+  const metrics = Object.fromEntries(data.map((d: any) => [d.name, d.values?.[0]?.value ?? d.total_value?.value ?? null]));
+  // Meta answers an empty set, not 0, for a number it does not have yet.
+  for (const n of names) if (!(n in metrics) && !(n in unavailable)) unavailable[n] = 'no data yet';
+  return { metrics, unavailable };
 }

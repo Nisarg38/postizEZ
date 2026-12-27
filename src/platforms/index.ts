@@ -118,7 +118,7 @@ export async function validatePost(platform: string, d: Draft): Promise<string[]
   const media = (m?: Media[]) => (m || []).map((x) => ({ path: x.url, alt: x.alt, thumbnail: x.thumbnail }));
   const valid = await p.checkValidity([media(d.media), ...(d.thread || []).map((t) => media(t.media))], d.settings || {}, []);
   if (valid !== true) problems.push(valid);
-  problems.push(...checkTags(platform, d.settings, d.media));
+  problems.push(...checkTags(platform, d.settings, d));
   const max = p.maxLength([], d.settings);
   for (const [i, text] of [d.text, ...(d.thread || []).map((t) => t.text)].entries()) {
     const n = length(platform, text);

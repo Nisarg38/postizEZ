@@ -103,7 +103,9 @@ When Postiz adds one upstream, delete its section and the line that calls it.
 | Feature | How it works | Delete when Postiz… |
 |---|---|---|
 | Instagram `location_id`, `user_tags`; Facebook `place` | While one of our posts publishes, `fetchHook` (called by the global `fetch` wrapper in `platforms/index.ts`) adds the post's tag settings to the container or feed request Postiz's code sends | sends these settings itself |
-| Instagram `audio`, `search_audio` | `search_audio` reads Meta's Audio API (`GET /ig_audio`); `fetchHook` adds `audio_configuration` to a reel's container. Not yet tested live | can search and attach Instagram audio |
+| `is_ai_generated` | Instagram: `fetchHook` adds it to the container. Facebook: sent with a reel's finish step; a labelled reel never falls back to a plain Page video, which can't carry the label. Not yet tested live | sends this setting itself |
+| Instagram `poll` | `fetchHook` adds `poll_attachment` to the container. Not yet tested live | sends polls itself |
+| `get_insights` | Reads `/{media}/insights` or `/{video}/video_insights`; if Meta refuses one metric, asks one by one and lists the refused ones | returns watch time and reports errors |
 | Facebook Reels | A single Facebook video goes through `/video_reels` (start, upload by URL, custom cover from `media[0].thumbnail`, finish) instead of Postiz's `/videos`. If Meta refuses before the finish step, nothing is live, so it falls back to Postiz's path and notes it on the post. `settings.as_reel: false` opts out | publishes Facebook videos as Reels |
 | `edit_published` | Facebook only: `POST /{post-id}` with `message` (feed posts) or `description` (videos, reels). Instagram's API cannot edit | can edit published posts |
 
