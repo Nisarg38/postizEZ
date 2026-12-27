@@ -10,6 +10,8 @@ The MCP tools, the CLI and the HTTP API share one operation table, `src/operatio
 | `list_accounts` | `accounts` | `accounts` | viewer | Accounts you may use, with their ids (e.g. `facebook:1234`) and `health` |
 | `list_posts` | `list` | `list [status]` | viewer | `queue` (soonest first), `pending`, `done`, `failed` or `all` |
 | `get_post` | `get` | `get <id>` | viewer | One post, with its live URL or error |
+| `search_audio` | `searchAudio` | | viewer | Songs Meta lets apps put on an Instagram reel, with the `id` for `settings.audio` |
+| `get_insights` | `insights` | | viewer | A live Facebook or Instagram post's numbers: views, reach, likes, comments, shares, saves; for reels watch time and skip rate |
 | `schedule_post` | `schedule` | `schedule …` | scheduler | Queue a post. Omit `at` to publish on the next cron run. Checked against the platform's rules first |
 | `update_post` | `update` | `update <id> …` | scheduler | Change a queued post |
 | `cancel_post` | `cancel` | `cancel <id>` | scheduler | Delete a queued or failed post |
@@ -49,7 +51,7 @@ Post statuses: `queue` → `pending` (the platform is still processing it) → `
 | Platform | Example |
 |---|---|
 | Facebook | `{"post_type": "post"}` (default), or `"story"`. Optional: `"title"` for a video, `"url"` for a link preview card on a text post, `"place"` (the id of a Facebook Page with a location). A single video posts as a **Reel** with `media[0].thumbnail` as its cover; `"as_reel": false` posts it as a plain Page video |
-| Instagram | `{"post_type": "post"}` (default), or `"story"`. A single video posts as a Reel. Optional: `"collaborators": [{"label": "username"}]` (up to 3), and for a single video `"is_trial_reel": true` with `"graduation_strategy": "MANUAL"` or `"SS_PERFORMANCE"` (shown to non-followers first), `"location_id"` (the id of a Facebook Page with a location), `"user_tags": [{"username": "…", "x": 0.5, "y": 0.5}]` (x and y from 0 to 1, images only; reels take usernames) |
+| Instagram | `{"post_type": "post"}` (default), or `"story"`. A single video posts as a Reel. Optional: `"collaborators": [{"label": "username"}]` (up to 3), and for a single video `"is_trial_reel": true` with `"graduation_strategy": "MANUAL"` or `"SS_PERFORMANCE"` (shown to non-followers first), `"location_id"` (the id of a Facebook Page with a location), `"user_tags": [{"username": "…", "x": 0.5, "y": 0.5}]` (x and y from 0 to 1, images only; reels take usernames), and on a reel `"audio": {"id": "…", "audio_volume": 60, "video_volume": 100}` (a song from `search_audio`; volumes 0 to 100). `"poll": ["A", "B"]` (2 to 4 answers of up to 25 characters; the caption is the question). `"is_ai_generated": true` (Meta's AI label; not on stories; on Facebook, reels only) |
 | X | `{"who_can_reply_post": "everyone"}` (default), or `following`, `mentionedUsers`, `subscribers`, `verified` |
 | Reddit (required) | `{"subreddit": [{"value": {"subreddit": "test", "title": "Hello", "type": "self", "is_flair_required": false}}]}` |
 

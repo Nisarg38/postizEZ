@@ -60,7 +60,8 @@ export async function startPublish(a: PublishAccount, post: PublishPost): Promis
       if (notes.length) note = notes.join('; ');
       return { res: { id: post.id, postId: videoId, releaseURL: reelUrl(videoId), status: 'pending', pendingData: { facebookReel: videoId } }, note };
     } catch (err) {
-      if (!(err instanceof BeforePublishing)) throw err;
+      // A plain Page video can't carry the AI label, so a labelled reel fails instead of losing it.
+      if (!(err instanceof BeforePublishing) || post.settings?.is_ai_generated === true) throw err;
       // Meta refused the Reels upload before anything went live: post it the Postiz way instead.
       note = `posted as a Page video; the Reels API refused it: ${err.message}`.slice(0, 500);
     }
